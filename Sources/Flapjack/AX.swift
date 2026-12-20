@@ -1,0 +1,179 @@
+import AppKit
+import ApplicationServices
+import StackCore
+
+// Private but long-stable calls that every macOS window manager relies on.
+// They work with System Integrity Protection on.
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
+@_silgen_name("CGSMainConnectionID")
+private func CGSMainConnectionID() -> Int32
+@_silgen_name("CGSCopySpacesForWindows")
+private func CGSCopySpacesForWindows(_ connection: Int32, _ mask: Int32, _ windows: CFArray) -> Unmanaged<CFArray>?
+
+extension AXUIElement {
+    func get<T>(_ name: String) -> T? {
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(self, name as CFString, &value) == .success else { return nil }
+        return value as? T
+    }
+
+    func element(_ name: String) -> AXUIElement? {
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(self, name as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    @discardableResult
+    func set(_ name: String, _ value: AnyObject) -> Bool {
+        AXUIElementSetAttributeValue(self, name as CFString, value) == .success
+    }
+
+    var windowID: WindowID? {
+        var id: CGWindowID = 0
+        return _AXUIElementGetWindow(self, &id) == .success && id != 0 ? id : nil
+    }
+
+    private func axValue(_ name: String) -> AXValue? {
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(self, name as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        return (value as! AXValue)
+    }
+
+    var frame: CGRect? {
+        var origin = CGPoint.zero, size = CGSize.zero
+        guard let p = axValue(kAXPositionAttribute), AXValueGetValue(p, .cgPoint, &origin),
+              let s = axValue(kAXSizeAttribute), AXValueGetValue(s, .cgSize, &size) else { return nil }
+        return CGRect(origin: origin, size: size)
+    }
+
+    func setPosition(_ point: CGPoint) {
+        var point = point
+        set(kAXPositionAttribute, AXValueCreate(.cgPoint, &point)!)
+    }
+
+    func setSize(_ size: CGSize) {
+        var size = size
+        set(kAXSizeAttribute, AXValueCreate(.cgSize, &size)!)
+    }
+
+    func isSettable(_ name: String) -> Bool {
+        var settable: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(self, name as CFString, &settable) == .success && settable.boolValue
+    }
+}
+
+/// False once a window is closed, or kept around by its app but no longer shown anywhere.
+func isOnSomeSpace(_ id: WindowID) -> Bool {
+    guard let spaces = CGSCopySpacesForWindows(CGSMainConnectionID(), 7, [NSNumber(value: id)] as CFArray)
+    else { return false }
+    return CFArrayGetCount(spaces.takeRetainedValue()) > 0
+}
+
+/// Overlays such as a dictation pill sit above all normal windows on their own layer.
+func isOverlay(_ id: WindowID) -> Bool {
+    var number = UnsafeRawPointer(bitPattern: UInt(id))
+    guard let list = CFArrayCreate(nil, &number, 1, nil),
+          let info = (CGWindowListCreateDescriptionFromArray(list) as? [[String: Any]])?.first,
+          let layer = info[kCGWindowLayer as String] as? Int else { return false }
+    return layer != 0
+}
+
+private struct ProcessSerialNumber { var high: UInt32 = 0, low: UInt32 = 0 }
+@_silgen_name("GetProcessForPID")
+private func GetProcessForPID(_ pid: pid_t, _ number: UnsafeMutableRawPointer) -> OSStatus
+private typealias SetFrontProcess = @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32) -> Int32
+private typealias PostEventRecord = @convention(c) (UnsafeMutableRawPointer, UnsafeMutableRawPointer) -> Int32
+
+private let skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+private let setFrontProcess = dlsym(skyLight, "_SLPSSetFrontProcessWithOptions").map { unsafeBitCast($0, to: SetFrontProcess.self) }
+private let postEventRecord = dlsym(skyLight, "SLPSPostEventRecordTo").map { unsafeBitCast($0, to: PostEventRecord.self) }
+
+/// Gives the keyboard to exactly this window, without changing which window covers which.
+///
+/// The public way activates an app and lets it pick one of its windows, which goes wrong when
+/// the app has windows in several workspaces. This is the method yabai uses; it needs no SIP changes.
+///
+/// `previous` is the window of the same app that has the keyboard now, if there is one.
+func giveKeyboard(to window: WindowID, of pid: pid_t, previous: WindowID? = nil) {
+    var process = ProcessSerialNumber()
+    guard GetProcessForPID(pid, &process) == noErr, let setFrontProcess, let postEventRecord else { return }
+
+    func post(_ kind: UInt8, _ window: WindowID, _ extra: [Int: UInt8]) {
+        var record = [UInt8](repeating: 0, count: 0xF8)
+        record[0x04] = 0xF8
+        record[0x08] = kind
+        for (i, byte) in extra { record[i] = byte }
+        withUnsafeBytes(of: window.littleEndian) { for (i, byte) in $0.enumerated() { record[0x3C + i] = byte } }
+        _ = record.withUnsafeMutableBytes { postEventRecord(&process, $0.baseAddress!) }
+    }
+
+    if let previous {
+        // An app already in front has to be told that one window lost the keyboard and another got it.
+        post(0x0D, previous, [0x8A: 2])
+        usleep(10_000)
+        post(0x0D, window, [0x8A: 1])
+    }
+    _ = setFrontProcess(&process, window, 0x200) // marks it as requested by the user
+
+    // Tell the app its window became key: a press and release record aimed outside its content.
+    var aim: [Int: UInt8] = [0x3A: 0x10]
+    for i in 0x20..<0x30 { aim[i] = 0xFF }
+    post(1, window, aim)
+    post(2, window, aim)
+}
+
+/// An app's real windows on any macOS Space, without overlays and tiny helpers.
+func normalWindows(of pid: pid_t) -> [WindowID] {
+    let list = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
+    return list.compactMap { info in
+        guard info[kCGWindowOwnerPID as String] as? pid_t == pid, info[kCGWindowLayer as String] as? Int == 0,
+              info[kCGWindowAlpha as String] as? Double ?? 1 > 0,
+              let bounds = info[kCGWindowBounds as String] as? [String: Double],
+              bounds["Width"] ?? 0 >= 80, bounds["Height"] ?? 0 >= 60,
+              let id = info[kCGWindowNumber as String] as? WindowID, isOnSomeSpace(id) else { return nil }
+        return id
+    }
+}
+
+/// Windows on screen, front to back.
+func windowOrder() -> [WindowID] {
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    return list.compactMap { $0[kCGWindowNumber as String] as? WindowID }
+}
+
+/// Window to owning process, for every window the system knows about.
+func allWindowOwners() -> [WindowID: pid_t] {
+    let list = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
+    return Dictionary(list.compactMap { info in
+        guard let id = info[kCGWindowNumber as String] as? WindowID,
+              let pid = info[kCGWindowOwnerPID as String] as? pid_t else { return nil }
+        return (id, pid)
+    }, uniquingKeysWith: { a, _ in a })
+}
+
+func after(_ seconds: Double, _ work: @escaping () -> Void) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+}
+
+/// Differs each time the Mac starts.
+func currentBoot() -> String? {
+    var size = 0
+    guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 0 else { return nil }
+    var text = [CChar](repeating: 0, count: size)
+    guard sysctlbyname("kern.bootsessionuuid", &text, &size, nil, 0) == 0 else { return nil }
+    return String(cString: text)
+}
+
+enum Log {
+    /// Set with --log <path>. Off otherwise.
+    static var file: FileHandle?
+    private static let start = Date()
+
+    static func write(_ text: @autoclosure () -> String) {
+        guard let file else { return }
+        file.write(Data(String(format: "%9.3f  ", Date().timeIntervalSince(start)).utf8 + Data((text() + "\n").utf8)))
+    }
+}

@@ -1,0 +1,767 @@
+import AppKit
+import ApplicationServices
+import os
+import StackCore
+
+/// Keeps real windows matching the WindowModel, and the model up to date with what the user does.
+/// Main thread only; Accessibility calls are handed to each ManagedApp's queue.
+final class WindowManager {
+    private final class Window {
+        let id: WindowID
+        let element: AXUIElement
+        let app: ManagedApp
+        /// Where it goes when floating.
+        var floatFrame: CGRect
+        var placement: Placement?
+        /// Whether that placement was as a floating window.
+        var placedFloating = false
+        /// Where it ended up after the last placement, which may differ from what was asked.
+        var settled: CGRect?
+        /// Learned when the window refuses to get narrower.
+        var minWidth: Double = 0
+        var checkedFit = false
+        /// Until then, a title that arrives late can still show this to be a settings window.
+        var undecidedUntil = Date.distantPast
+        var snapBacks: [Date] = []
+        /// Lets a queued move be skipped when a newer one is already waiting.
+        let latest = OSAllocatedUnfairLock(initialState: 0)
+
+        init(_ found: WindowSnapshot, app: ManagedApp) {
+            id = found.id
+            element = found.element
+            self.app = app
+            floatFrame = found.frame
+        }
+    }
+
+    private enum Placement: Equatable { case hidden(HidingSpot), shown(CGRect) }
+    private struct Parked { var workspace: Int; var floating: Bool; var floatFrame: CGRect }
+    enum FocusMode { case ifChanged, always, never }
+
+    private(set) var model = WindowModel()
+    private(set) var config = Config()
+    var onChange: () -> Void = {}
+
+    private var apps: [pid_t: ManagedApp] = [:]
+    private var windows: [WindowID: Window] = [:]
+    /// Minimized, hidden (Cmd-H) and native full-screen windows, with where to put them back.
+    private var parked: [WindowID: Parked] = [:]
+
+    /// The focus change we asked for and are waiting to see happen. Until then, reports of other
+    /// windows are leftovers from before and must not drag the user back to another workspace.
+    private var pendingFocus: (id: WindowID?, deadline: Date, retried: Bool)?
+    private var lastFocus: WindowID?
+    /// Set when we change the focus ourselves; floats are lifted once for each such change.
+    private var shouldLiftFloats = false
+    /// While floats are being lifted the focus hops around by our own doing.
+    private var ignoreFocusUntil = Date.distantPast
+    /// The last time an app coming forward took the user to another workspace.
+    private var lastJump: (from: Int, app: pid_t, at: Date)?
+    /// A new window asked for with a shortcut, and where it should open.
+    private var expected: (bundleID: String, workspace: Int, until: Date)?
+    /// True from a step until Cmd is let go. Floats wait for that, so they do not flicker on the way.
+    private var isStepping = false
+    private var inNativeFullScreen = false
+    private var isStarting = true
+    private var movedWindows: Set<WindowID> = []
+    private var area = CGRect.zero
+    private var hidingSpot = HidingSpot(screen: .zero, side: .right)
+
+    // MARK: Start and stop
+
+    func start(config: Config) {
+        self.config = config
+        measureScreen()
+        restoreState()
+
+        let center = NSWorkspace.shared.notificationCenter
+        func on(_ name: Notification.Name, _ handle: @escaping (NSRunningApplication) -> Void) {
+            center.addObserver(forName: name, object: nil, queue: .main) { note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                handle(app)
+            }
+        }
+        on(NSWorkspace.didLaunchApplicationNotification) { [weak self] in self?.track($0) }
+        on(NSWorkspace.didTerminateApplicationNotification) { [weak self] in self?.appQuit($0.processIdentifier) }
+        on(NSWorkspace.didActivateApplicationNotification) { [weak self] app in
+            self?.track(app)
+            self?.checkFocus()
+        }
+        on(NSWorkspace.didHideApplicationNotification) { [weak self] in self?.appHidden($0.processIdentifier) }
+        on(NSWorkspace.didUnhideApplicationNotification) { [weak self] app in
+            self?.apps[app.processIdentifier].map { self?.scan($0) }
+        }
+        center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            after(1) { self?.screenChanged() }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in after(0.5) { self?.screenChanged() } }
+
+        NSWorkspace.shared.runningApplications.forEach(track)
+        after(1) { [weak self] in
+            guard let self else { return }
+            isStarting = false
+            // Anything remembered from last time that never showed up is gone.
+            for id in model.allWindows where windows[id] == nil { model.remove(id) }
+            commit()
+            checkFocus()
+        }
+    }
+
+    /// Puts every window back on screen. Called on quit, so nothing is left in the corner.
+    func restoreAllWindows() {
+        let group = DispatchGroup()
+        for window in windows.values {
+            guard case .hidden = window.placement else { continue }
+            let frame = model.isFloating(window.id) ? window.floatFrame : area
+            window.latest.withLock { $0 += 1 }
+            window.app.queue.async(group: group) { _ = window.app.place(window.element, at: frame) }
+        }
+        _ = group.wait(timeout: .now() + 3)
+    }
+
+    // MARK: Hotkey actions
+
+    /// Returns true when this went to the next window rather than changing workspace.
+    @discardableResult
+    func press(_ number: Int) -> Bool {
+        let steps = number == model.current && !inNativeFullScreen
+        if steps || number != model.current { model.press(number) }
+        if steps { isStepping = true }
+        lastJump = nil
+        Log.write("press \(number) -> \(describe())")
+        commit(focus: .always)
+        return steps
+    }
+
+    /// Call when Cmd is let go after stepping through the stack.
+    func endStepping() {
+        isStepping = false
+        liftFloatsSoon()
+    }
+
+    func moveFocused(to number: Int) {
+        act { $0.move($1, to: number) }
+    }
+
+    func toggleFloat() {
+        act { model, id in
+            let floating = !model.isFloating(id)
+            self.windows[id]?.undecidedUntil = .distantPast
+            if floating, let window = self.windows[id], !self.isUsable(window.floatFrame) || self.fills(window.floatFrame.size) {
+                window.floatFrame = self.centered(window.floatFrame.size)
+            }
+            if !floating { self.windows[id]?.checkedFit = false }
+            model.setFloating(id, floating)
+        }
+    }
+
+    private func act(_ change: (inout WindowModel, WindowID) -> Void) {
+        guard !inNativeFullScreen, let id = model.currentWorkspace.focus else { return NSSound.beep() }
+        change(&model, id)
+        Log.write("action on \(id) -> \(describe())")
+        commit(focus: .always)
+    }
+
+    /// Opens a new window of an app in this workspace, starting the app if needed.
+    func newWindow(of bundleID: String) {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            Log.write("no app \(bundleID)")
+            return NSSound.beep()
+        }
+        Log.write("new window of \(bundleID) in \(model.current)")
+        expected = (bundleID.lowercased(), model.current, Date().addingTimeInterval(5))
+        let open = { NSWorkspace.shared.openApplication(at: url, configuration: .init()) }
+        guard let app = apps.values.first(where: { $0.app.bundleIdentifier?.lowercased() == bundleID.lowercased() }) else {
+            return open()
+        }
+        app.queue.async {
+            if !app.pressNewWindow() { DispatchQueue.main.async(execute: open) }
+        }
+    }
+
+    /// Closes the window in use, and quits its app if that was the last one.
+    func closeFocused() {
+        func close(_ window: AXUIElement, _ app: ManagedApp) {
+            app.queue.async {
+                let done = app.close(window)
+                Log.write("close in \(app.name): \(done)")
+                if !done { DispatchQueue.main.async { NSSound.beep() } }
+            }
+        }
+        // Right after a change the old window may still have the keyboard. Go by what is on screen.
+        if let pending = pendingFocus {
+            guard let window = pending.id.flatMap({ windows[$0] }) else { return NSSound.beep() }
+            return close(window.element, window.app)
+        }
+        guard let front = NSWorkspace.shared.frontmostApplication, let app = apps[front.processIdentifier] else {
+            return NSSound.beep()
+        }
+        app.queue.async {
+            let window = app.focusedElementNow()
+            let id = window?.windowID
+            DispatchQueue.main.async { [weak self] in
+                // Never close something in a workspace the user is not looking at.
+                guard let self, let window, let id,
+                      model.workspace(of: id).map({ $0 == self.model.current }) ?? true else { return NSSound.beep() }
+                close(window, app)
+            }
+        }
+    }
+
+    func toggleSplit() {
+        guard !inNativeFullScreen, model.toggleSplit() else { return NSSound.beep() }
+        Log.write("split -> \(describe())")
+        commit(focus: .always)
+    }
+
+    func focusSide(_ side: Side) {
+        model.focusSide(side)
+        commit(focus: .always)
+    }
+
+    func nudgeDivider(_ side: Side) {
+        model.nudgeDivider(by: side == .left ? -0.05 : 0.05)
+        commit()
+    }
+
+    func go(to number: Int) {
+        model.go(to: number)
+        commit(focus: .always)
+    }
+
+    func focus(_ id: WindowID) {
+        model.focus(id)
+        commit(focus: .always)
+    }
+
+    func icon(of id: WindowID) -> NSImage? { windows[id]?.app.app.icon }
+    func name(of id: WindowID) -> String { windows[id]?.app.name ?? "?" }
+
+    // MARK: Config
+
+    /// Rules apply to new windows, and straight away to open windows of apps whose rule changed.
+    func reload(_ new: Config) {
+        let old = config
+        config = new
+        defer { Log.write("config applied -> \(describe())") }
+        for (id, window) in windows {
+            let app = window.app.app
+            let before = old.rule(name: app.localizedName, bundleID: app.bundleIdentifier)
+            let now = new.rule(name: app.localizedName, bundleID: app.bundleIdentifier)
+            if now.float != before.float, let float = now.float { model.setFloating(id, float) }
+            if now.workspace != before.workspace, let number = now.workspace { model.move(id, to: number) }
+        }
+        commit()
+    }
+
+    // MARK: Following apps and windows
+
+    private func track(_ app: NSRunningApplication) {
+        let pid = app.processIdentifier
+        guard apps[pid] == nil, app.activationPolicy == .regular, !app.isTerminated,
+              pid != ProcessInfo.processInfo.processIdentifier else { return }
+        apps[pid] = ManagedApp(app) { [weak self] app, event, element in self?.handle(event, from: app, element) }
+    }
+
+    private func appQuit(_ pid: pid_t) {
+        guard let app = apps.removeValue(forKey: pid) else { return }
+        app.stop()
+        for window in windows.values where window.app === app { forget(window.id) }
+        commit()
+        // Keep it alive a little longer: an event may still be on its way to it.
+        after(5) { _ = app }
+    }
+
+    private func appHidden(_ pid: pid_t) {
+        for window in windows.values where window.app.pid == pid { park(window.id) }
+        commit()
+    }
+
+    private func forget(_ id: WindowID) {
+        model.remove(id)
+        windows[id] = nil
+        parked[id] = nil
+    }
+
+    /// Takes a window out of its workspace but remembers where it belongs.
+    private func park(_ id: WindowID) {
+        guard let number = model.workspace(of: id), let window = windows[id] else { return }
+        parked[id] = Parked(workspace: number, floating: model.isFloating(id), floatFrame: window.floatFrame)
+        model.remove(id)
+        windows[id] = nil
+    }
+
+    private func handle(_ event: String, from app: ManagedApp, _ element: AXUIElement) {
+        switch event {
+        case kAXUIElementDestroyedNotification:
+            if let window = windows.values.first(where: { CFEqual($0.element, element) }) {
+                Log.write("closed \(window.id) \(app.name)")
+                forget(window.id)
+                commit()
+            }
+        case kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification:
+            checkFocus()
+        case kAXWindowMovedNotification, kAXWindowResizedNotification:
+            if let window = windows.values.first(where: { CFEqual($0.element, element) }) {
+                windowMoved(window.id)
+            } else {
+                // Leaving native full screen shows up as a resize of a parked window.
+                scan(app)
+            }
+        default:
+            scan(app)
+            // A new window can change its mind about what it is just after opening.
+            if event == kAXWindowCreatedNotification {
+                after(0.3) { [weak self] in self?.scan(app) }
+                after(1.2) { [weak self] in self?.scan(app) }
+            }
+        }
+    }
+
+    private func scan(_ app: ManagedApp) {
+        app.scan { [weak self] found in
+            guard let self, let found, apps[app.pid] === app else { return }
+            update(app, found)
+        }
+    }
+
+    private func update(_ app: ManagedApp, _ found: [WindowSnapshot]) {
+        let before = model
+        let seen = Set(found.map(\.id))
+        for window in windows.values where window.app === app && !seen.contains(window.id) {
+            // Windows on another macOS Space are not listed either, so check before dropping one.
+            if !isOnSomeSpace(window.id) { forget(window.id) }
+        }
+        let isFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.pid
+        for item in found where item.kind != .ignore {
+            if item.isMinimized || item.isFullScreen || app.app.isHidden {
+                if item.isFullScreen, lastFocus == item.id { inNativeFullScreen = true }
+                park(item.id)
+            } else if windows[item.id] == nil {
+                adopt(item, app, isFront: isFront)
+            } else if item.kind == .float, let window = windows[item.id], window.undecidedUntil > Date() {
+                window.undecidedUntil = .distantPast
+                window.checkedFit = true
+                model.setFloating(item.id, true)
+            }
+        }
+        if model != before {
+            Log.write("\(app.name) changed -> \(describe())")
+            commit()
+            if isFront { checkFocus() }
+        }
+    }
+
+    private func adopt(_ item: WindowSnapshot, _ app: ManagedApp, isFront: Bool) {
+        let window = Window(item, app: app)
+        windows[item.id] = window
+        if Log.file != nil { app.queue.async { Log.write("\(item.id) \(app.name): \(item.kind), \(app.describe(item.element))") } }
+        if !isUsable(window.floatFrame) { window.floatFrame = centered(window.floatFrame.size) }
+        if model.workspace(of: item.id) != nil { return } // remembered from last time
+
+        let rule = config.rule(name: app.app.localizedName, bundleID: app.app.bundleIdentifier)
+        let home = parked.removeValue(forKey: item.id)
+        // Opening a new window of an app first brings its old ones forward, wherever they are.
+        // The new window belongs where the user was when they asked for it.
+        var wanted: Int?
+        if home == nil, let expected, expected.until > Date(), expected.bundleID == app.app.bundleIdentifier?.lowercased() {
+            wanted = rule.workspace ?? expected.workspace
+            self.expected = nil
+            // Undo the app taking the user elsewhere, but not the user going elsewhere.
+            if lastJump?.app == app.pid, model.current != expected.workspace { model.go(to: expected.workspace) }
+            lastJump = nil
+        } else if isFront, home == nil, rule.workspace == nil, item.kind == .stack,
+           let jump = lastJump, jump.app == app.pid, jump.at.timeIntervalSinceNow > -0.7 {
+            Log.write("new window, back to \(jump.from)")
+            model.go(to: jump.from)
+            lastJump = nil
+        }
+        let number = home?.workspace ?? wanted ?? rule.workspace ?? model.current
+        let onTop = isFront || wanted != nil
+        let floating = home?.floating ?? rule.float.map { $0 } ?? (item.kind == .float)
+        if rule.float != nil || home != nil { window.checkedFit = true }
+        if rule.float == nil, home == nil, !floating { window.undecidedUntil = Date().addingTimeInterval(2) }
+        if wanted != nil, floating { window.floatFrame = centered(window.floatFrame.size) }
+        if let home {
+            // Coming back from hidden or minimized. Several may return at once, to several
+            // workspaces; the one that gets the focus then comes to the top and takes you along.
+            window.floatFrame = home.floatFrame
+            model.add(item.id, to: number, floating: floating, at: .bottom)
+            return
+        }
+        model.add(item.id, to: number, floating: floating, at: isStarting ? .bottom : onTop ? .top : .behind)
+        // Opening an app that lives elsewhere takes you there.
+        if !isStarting, number != model.current, wanted == nil ? isFront : rule.workspace != nil { model.go(to: number) }
+    }
+
+    // MARK: Following the focus
+
+    private func checkFocus() {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return }
+        guard let app = apps[front.processIdentifier] else {
+            if front.processIdentifier == ProcessInfo.processInfo.processIdentifier, pendingFocus?.id == nil {
+                pendingFocus = nil
+            }
+            return
+        }
+        app.focusedWindow { [weak self] id in
+            // Skip answers that are already out of date.
+            guard let self, NSWorkspace.shared.frontmostApplication?.processIdentifier == app.pid else { return }
+            focusReported(id, app)
+        }
+    }
+
+    private func focusReported(_ id: WindowID?, _ app: ManagedApp) {
+        if Date() < ignoreFocusUntil { return }
+        if let pending = pendingFocus {
+            if pending.id == id {
+                pendingFocus = nil
+                inNativeFullScreen = false
+                liftFloatsSoon()
+                return
+            }
+            if Date() < pending.deadline { return }
+            pendingFocus = nil
+            if let wanted = pending.id, let window = windows[wanted], wanted == model.currentWorkspace.focus {
+                if !pending.retried {
+                    Log.write("focus did not reach \(wanted), trying again")
+                    return requestFocus(wanted, retried: true)
+                }
+                // The app insists on its other window. That is not the user going there.
+                if window.app === app, id.flatMap(model.workspace) != model.current { return }
+            }
+        }
+        guard let id else { return }
+        guard windows[id] != nil, let number = model.workspace(of: id) else {
+            app.scan { [weak self] found in
+                guard let self, let found, apps[app.pid] === app else { return }
+                inNativeFullScreen = found.contains { $0.id == id && $0.isFullScreen }
+                update(app, found)
+            }
+            return
+        }
+        inNativeFullScreen = false
+        if id == model.currentWorkspace.focus { lastFocus = id; return }
+        if number == model.current { return follow(id) }
+
+        // Focus landed in another workspace. If the user went there, follow. But when a window closes,
+        // quits or hides, macOS picks some other window by itself; that must not pull the user away.
+        guard let previous = model.currentWorkspace.focus, let window = windows[previous] else { return follow(id) }
+        window.app.queue.async {
+            let minimized: Bool = window.element.get(kAXMinimizedAttribute) ?? false
+            DispatchQueue.main.async { [weak self] in
+                guard let self, pendingFocus == nil, windows[previous] === window else { return }
+                if window.app.app.isTerminated || !isOnSomeSpace(previous) {
+                    forget(previous)
+                } else if window.app.app.isHidden || minimized {
+                    park(previous)
+                } else {
+                    return follow(id)
+                }
+                Log.write("stayed in \(model.current) after \(previous) went away")
+                commit(focus: .always)
+            }
+        }
+    }
+
+    private func follow(_ id: WindowID) {
+        let before = model.current
+        model.focus(id)
+        if model.current != before, let pid = windows[id]?.app.pid { lastJump = (before, pid, Date()) }
+        lastFocus = id
+        Log.write("followed focus to \(id) -> \(describe())")
+        commit(focus: .never)
+    }
+
+    private func requestFocus(_ id: WindowID?, retried: Bool = false) {
+        pendingFocus = (id, Date().addingTimeInterval(0.5), retried)
+        lastFocus = id
+        shouldLiftFloats = true
+        ignoreFocusUntil = .distantPast
+        if let id, let window = windows[id] {
+            window.app.queue.async {
+                giveKeyboard(to: id, of: window.app.pid)
+                AXUIElementPerformAction(window.element, kAXRaiseAction as CFString)
+            }
+        } else {
+            // Empty workspace: take the keyboard ourselves, so typing does not go to a window you cannot see.
+            NSApp.activate()
+        }
+        after(0.1) { [weak self] in self?.checkFocus() }
+        after(0.55) { [weak self] in self?.checkFocus() }
+    }
+
+    /// Floating windows stay above the stack. macOS only lets the app in front lift its windows, so
+    /// each buried one comes to the front for a moment and then the stack gets the keyboard back.
+    /// Only after our own focus changes: after a click this would close menus the click had opened.
+    private func liftFloatsSoon() {
+        guard shouldLiftFloats, pendingFocus == nil, !isStepping else { return }
+        shouldLiftFloats = false
+        let focus = model.currentWorkspace.focus
+        // The app reports its focus a moment before the window is really on top.
+        after(0.06) { [weak self] in
+            guard let self, pendingFocus == nil, model.currentWorkspace.focus == focus else { return }
+            liftFloats()
+        }
+    }
+
+    private func liftFloats(isRecheck: Bool = false) {
+        let workspace = model.currentWorkspace
+        guard let focus = workspace.focus, let target = windows[focus], workspace.stack.contains(focus) else { return }
+        let order = windowOrder()
+        guard let depth = order.firstIndex(of: focus) else { return }
+        let buried = workspace.floating.reversed().filter { order.firstIndex(of: $0).map { $0 > depth } ?? false }
+            .compactMap { windows[$0] }
+        guard !buried.isEmpty else { return }
+        Log.write("lifting floats \(buried.map(\.id)) above \(focus)")
+        ignoreFocusUntil = Date().addingTimeInterval(0.35)
+        target.app.queue.async {
+            for window in buried {
+                giveKeyboard(to: window.id, of: window.app.pid)
+                AXUIElementPerformAction(window.element, kAXRaiseAction as CFString)
+            }
+            let last = buried.last.flatMap { $0.app === target.app ? $0.id : nil }
+            giveKeyboard(to: focus, of: target.app.pid, previous: last)
+            // When the float belongs to the same app, it sometimes holds on to the keyboard.
+            // Typing must never go to the wrong window, so check at once and insist.
+            guard last != nil else { return }
+            for attempt in 1...8 {
+                usleep(20_000)
+                guard let actual = target.app.focusedWindowNow(), actual != focus,
+                      buried.contains(where: { $0.id == actual }) else { continue }
+                Log.write("keyboard stayed on \(actual), handing it back to \(focus) (\(attempt))")
+                giveKeyboard(to: focus, of: target.app.pid, previous: actual)
+            }
+        }
+        after(0.4) { [weak self] in
+            guard let self else { return }
+            checkFocus()
+            // During very fast switching an app can raise itself late, so look once more.
+            if !isRecheck, pendingFocus == nil, !isStepping, model.currentWorkspace.focus == focus,
+               NSEvent.pressedMouseButtons == 0 {
+                liftFloats(isRecheck: true)
+            }
+        }
+    }
+
+    // MARK: Putting windows in place
+
+    /// Makes the screen match the model.
+    func commit(focus: FocusMode = .ifChanged) {
+        guard !isStarting else { return }
+        let workspace = model.currentWorkspace
+
+        if let split = workspace.split, let left = windows[split.left], let right = windows[split.right] {
+            let halves = Layout.halves(of: area, ratio: workspace.ratio, minLeft: left.minWidth, minRight: right.minWidth)
+            place(left, .shown(halves.left))
+            place(right, .shown(halves.right))
+            for id in workspace.waiting { hide(id) }
+        } else {
+            for id in workspace.stack { windows[id].map { place($0, .shown(area)) } }
+        }
+        for id in workspace.floating {
+            guard let window = windows[id] else { continue }
+            // Leave a floating window where the user put it; only bring it back from hiding.
+            if window.placedFloating, case .shown = window.placement { continue }
+            place(window, .shown(window.floatFrame))
+        }
+        for (number, other) in model.workspaces where number != model.current {
+            for id in other.stack + other.floating { hide(id) }
+        }
+
+        let target = workspace.focus
+        if focus == .always || (focus == .ifChanged && target != lastFocus && !inNativeFullScreen) {
+            requestFocus(target)
+        }
+        onChange()
+        saveState()
+    }
+
+    private func hide(_ id: WindowID) {
+        windows[id].map { place($0, .hidden(hidingSpot)) }
+    }
+
+    private func place(_ window: Window, _ placement: Placement) {
+        let floating = model.isFloating(window.id)
+        guard window.placement != placement || window.placedFloating != floating else { return }
+        let wasShownFloating = window.placedFloating && { if case .shown = window.placement { true } else { false } }()
+        window.placement = placement
+        window.placedFloating = floating
+        window.settled = nil
+        let ticket = window.latest.withLock { $0 += 1; return $0 }
+        let isLatest = { window.latest.withLock { $0 } == ticket }
+
+        window.app.queue.async {
+            guard isLatest() else { return }
+            switch placement {
+            case .hidden(let spot):
+                let frame = window.element.frame
+                window.element.setPosition(spot.origin(width: Double(frame?.width ?? spot.screen.width)))
+                DispatchQueue.main.async {
+                    if wasShownFloating, let frame { window.floatFrame = frame }
+                }
+            case .shown(let target):
+                let actual = window.app.place(window.element, at: target)
+                DispatchQueue.main.async { [weak self] in
+                    guard isLatest(), let actual else { return }
+                    self?.settled(window, target: target, actual: actual)
+                }
+            }
+        }
+    }
+
+    private func settled(_ window: Window, target: CGRect, actual: CGRect) {
+        window.settled = actual
+        guard !model.isFloating(window.id) else { return }
+
+        if !window.checkedFit {
+            window.checkedFit = true
+            // It will not grow to fill the screen: a fixed-size window that did not say so.
+            if actual.width < target.width * 0.75 || actual.height < target.height * 0.75 {
+                Log.write("\(window.id) \(window.app.name) will not resize, floating it")
+                if !isUsable(window.floatFrame) { window.floatFrame = centered(actual.size) }
+                model.setFloating(window.id, true)
+                return commit()
+            }
+        }
+        if actual.width > target.width + 2, actual.width > window.minWidth {
+            Log.write("\(window.id) \(window.app.name) is at least \(actual.width) wide")
+            window.minWidth = actual.width
+            commit(focus: .never)
+        }
+    }
+
+    /// The user dragged or resized something. Floating windows keep it; stacked ones go back.
+    private func windowMoved(_ id: WindowID) {
+        guard movedWindows.insert(id).inserted else { return }
+        after(0.3) { [weak self] in
+            guard let self else { return }
+            movedWindows.remove(id)
+            guard let window = windows[id], let placement = window.placement else { return }
+            if NSEvent.pressedMouseButtons != 0 { return windowMoved(id) }
+            if case .hidden = placement { return hiddenWindowMoved(window, placement) }
+            window.app.queue.async {
+                let frame = window.element.frame
+                let fullScreen: Bool = window.element.get("AXFullScreen") ?? false
+                DispatchQueue.main.async { self.windowLanded(window, frame, fullScreen: fullScreen) }
+            }
+        }
+    }
+
+    /// macOS pulls a hidden window into view when it opens a dialog. If it has the focus we go
+    /// to its workspace; otherwise it goes back to hiding until the user gets there.
+    private func hiddenWindowMoved(_ window: Window, _ placement: Placement) {
+        checkFocus()
+        after(0.3) { [weak self] in
+            guard let self, windows[window.id] === window, window.placement == placement else { return }
+            window.app.queue.async {
+                guard let frame = window.element.frame else { return }
+                DispatchQueue.main.async {
+                    guard window.placement == placement, self.hidingSpot.isOut(frame), self.maySnapBack(window) else { return }
+                    Log.write("\(window.id) came out of hiding, putting it back")
+                    window.placement = nil
+                    self.place(window, placement)
+                }
+            }
+        }
+    }
+
+    /// False for an app that keeps fighting back.
+    private func maySnapBack(_ window: Window) -> Bool {
+        window.snapBacks = window.snapBacks.filter { $0.timeIntervalSinceNow > -5 } + [Date()]
+        return window.snapBacks.count <= 3
+    }
+
+    private func windowLanded(_ window: Window, _ frame: CGRect?, fullScreen: Bool) {
+        guard windows[window.id] === window, let frame, case .shown = window.placement else { return }
+        if fullScreen { return scan(window.app) }
+        if model.isFloating(window.id) {
+            window.floatFrame = frame
+            return
+        }
+        guard let settled = window.settled, !frame.isClose(to: settled) else { return }
+        guard maySnapBack(window) else { return }
+        let placement = window.placement!
+        window.placement = nil
+        place(window, placement)
+    }
+
+    // MARK: Screen
+
+    private func screenChanged() {
+        measureScreen()
+        for window in windows.values {
+            window.placement = nil
+            if !isUsable(window.floatFrame) { window.floatFrame = centered(window.floatFrame.size) }
+        }
+        Log.write("screen is now \(area)")
+        commit(focus: .never)
+    }
+
+    /// Accessibility counts from the top left; AppKit from the bottom left.
+    private func measureScreen() {
+        guard let screen = NSScreen.screens.first else { return }
+        let visible = screen.visibleFrame
+        area = CGRect(x: visible.minX, y: screen.frame.maxY - visible.maxY, width: visible.width, height: visible.height)
+        func flipped(_ other: NSScreen) -> CGRect {
+            CGRect(x: other.frame.minX, y: screen.frame.maxY - other.frame.maxY, width: other.frame.width, height: other.frame.height)
+        }
+        hidingSpot = Layout.hidingSpot(on: flipped(screen), others: NSScreen.screens.dropFirst().map(flipped))
+    }
+
+    private func isUsable(_ frame: CGRect) -> Bool {
+        let shown = frame.intersection(area)
+        return !shown.isNull && shown.width >= min(frame.width, 100) && shown.height >= min(frame.height, 60)
+            && frame.minY >= area.minY - 1
+    }
+
+    private func fills(_ size: CGSize) -> Bool {
+        size.width > area.width * 0.9 && size.height > area.height * 0.9
+    }
+
+    private func centered(_ size: CGSize) -> CGRect {
+        // A window that filled the screen gets smaller, so you can see that it floats.
+        let scale = fills(size) ? 0.7 : 1
+        let width = min(size.width, area.width) * scale, height = min(size.height, area.height) * scale
+        return CGRect(x: area.midX - width / 2, y: area.midY - height / 2, width: width, height: height).integral
+    }
+
+    // MARK: Remembering across restarts
+
+    private struct SavedState: Codable {
+        /// Which start of the Mac this is from. Window and process numbers begin again after a restart.
+        var boot: String? = currentBoot()
+        var model: WindowModel
+        var owners: [WindowID: pid_t]
+    }
+
+    private static let stateFile = URL.applicationSupportDirectory.appending(path: "Flapjack/state.json")
+
+    private func saveState() {
+        let state = SavedState(model: model, owners: windows.mapValues { $0.app.pid })
+        try? FileManager.default.createDirectory(at: Self.stateFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? JSONEncoder().encode(state).write(to: Self.stateFile, options: .atomic)
+    }
+
+    /// Window numbers are only good while the window lives, so keep just those with the same owner.
+    private func restoreState() {
+        guard let data = try? Data(contentsOf: Self.stateFile),
+              var state = try? JSONDecoder().decode(SavedState.self, from: data),
+              state.boot == currentBoot() else { return }
+        let owners = allWindowOwners()
+        for id in state.model.allWindows where owners[id] == nil || owners[id] != state.owners[id] {
+            state.model.remove(id)
+        }
+        model = state.model
+    }
+
+    private func describe() -> String {
+        let spaces = model.workspaces.sorted { $0.key < $1.key }.filter { !$0.value.isEmpty }.map { number, w in
+            "\(number):\(w.stack)" + (w.split.map { " split \($0.left)|\($0.right)" } ?? "")
+                + (w.floating.isEmpty ? "" : " float \(w.floating)")
+        }
+        return "on \(model.current) focus \(model.currentWorkspace.focus.map(String.init) ?? "-") {\(spaces.joined(separator: "; "))}"
+    }
+}

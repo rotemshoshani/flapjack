@@ -1,0 +1,153 @@
+/// The settings file: a small, strict subset of TOML.
+public struct Config: Equatable, Sendable {
+    public struct Rule: Equatable, Sendable {
+        /// App name or bundle identifier, compared without regard to case.
+        public var app: String
+        /// true = always float, false = always stack, nil = decide from the window.
+        public var float: Bool?
+        public var workspace: Int?
+    }
+
+    /// A shortcut that opens a new window of an app in the current workspace.
+    public struct Key: Equatable, Sendable {
+        /// "a" to "z", or "enter".
+        public var key: String
+        public var shift: Bool
+        /// Bundle identifier.
+        public var newWindow: String
+    }
+
+    public struct Problem: Error, Equatable, CustomStringConvertible {
+        public var line: Int
+        public var message: String
+        public var description: String { "Line \(line): \(message)" }
+    }
+
+    public var rules: [Rule] = []
+    public var keys: [Key] = []
+    /// Cmd + Shift + left/right moves the divider while split.
+    public var dividerKeys = false
+    /// A shell command to run each time Flapjack starts.
+    public var atStart: String?
+
+    public init() {}
+
+    /// All matching rules merged; a later rule wins over an earlier one.
+    public func rule(name: String?, bundleID: String?) -> Rule {
+        var merged = Rule(app: bundleID ?? name ?? "")
+        for rule in rules {
+            let app = rule.app.lowercased()
+            guard app == name?.lowercased() || app == bundleID?.lowercased() else { continue }
+            merged.float = rule.float ?? merged.float
+            merged.workspace = rule.workspace ?? merged.workspace
+        }
+        return merged
+    }
+
+    public init(toml: String) throws {
+        enum Section { case top, rule, key }
+        var section = Section.top, sectionLine = 0
+
+        func finishSection() throws {
+            switch section {
+            case .top: break
+            case .rule:
+                if rules.last!.app.isEmpty { throw Problem(line: sectionLine, message: "this rule needs an app") }
+            case .key:
+                if keys.last!.key.isEmpty { throw Problem(line: sectionLine, message: "this key needs a press") }
+                if keys.last!.newWindow.isEmpty { throw Problem(line: sectionLine, message: "this key needs a new_window") }
+            }
+        }
+
+        for (index, raw) in toml.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+            let number = index + 1
+            let line = Self.trim(Self.withoutComment(raw))
+            if line.isEmpty { continue }
+
+            if line.hasPrefix("[") {
+                try finishSection()
+                switch line {
+                case "[[rule]]":
+                    section = .rule
+                    rules.append(Rule(app: ""))
+                case "[[key]]":
+                    section = .key
+                    keys.append(Key(key: "", shift: false, newWindow: ""))
+                default: throw Problem(line: number, message: "expected [[rule]] or [[key]], found \(line)")
+                }
+                sectionLine = number
+                continue
+            }
+
+            guard let equals = line.firstIndex(of: "=") else {
+                throw Problem(line: number, message: "expected name = value")
+            }
+            let key = Self.trim(line[..<equals])
+            let value = try Self.value(Self.trim(line[line.index(after: equals)...]), line: number)
+
+            switch (section, key, value) {
+            case (.rule, "app", .string(let app)): rules[rules.count - 1].app = app
+            case (.rule, "float", .bool(let float)): rules[rules.count - 1].float = float
+            case (.rule, "workspace", .int(let workspace)):
+                guard WindowModel.workspaceNumbers.contains(workspace) else {
+                    throw Problem(line: number, message: "workspace must be 1 to 9")
+                }
+                rules[rules.count - 1].workspace = workspace
+            case (.top, "divider_keys", .bool(let on)): dividerKeys = on
+            case (.top, "at_start", .string(let command)): atStart = command.isEmpty ? nil : command
+            case (.key, "press", .string(let press)):
+                var parts = press.lowercased().split(separator: "+").map(Self.trim)
+                let name = parts.popLast() ?? ""
+                let isKey = name == "enter" || (name.count == 1 && ("a"..."z").contains(name))
+                guard isKey, parts == ["cmd"] || parts == ["cmd", "shift"] else {
+                    throw Problem(line: number, message: "press must look like cmd+f, cmd+shift+f or cmd+enter")
+                }
+                keys[keys.count - 1].key = name
+                keys[keys.count - 1].shift = parts.count == 2
+            case (.key, "new_window", .string(let app)): keys[keys.count - 1].newWindow = app
+            case (.top, "at_start", _), (.rule, "app", _), (.key, "press", _), (.key, "new_window", _):
+                throw Problem(line: number, message: "\(key) must be text in quotes")
+            case (.rule, "float", _), (.top, "divider_keys", _):
+                throw Problem(line: number, message: "\(key) must be true or false")
+            case (.rule, "workspace", _): throw Problem(line: number, message: "workspace must be a number, 1 to 9")
+            default: throw Problem(line: number, message: "unknown setting \(key)")
+            }
+        }
+        try finishSection()
+    }
+
+    private enum Value { case string(String), int(Int), bool(Bool) }
+
+    private static func value(_ text: String, line: Int) throws -> Value {
+        if text == "true" { return .bool(true) }
+        if text == "false" { return .bool(false) }
+        if let int = Int(text) { return .int(int) }
+        if let quote = text.first, quote == "\"" || quote == "'", text.count >= 2, text.last == quote {
+            let inner = text.dropFirst().dropLast()
+            if !inner.contains(quote) { return .string(String(inner)) }
+        }
+        throw Problem(line: line, message: "cannot read the value \(text)")
+    }
+
+    private static func withoutComment(_ line: Substring) -> Substring {
+        var quote: Character?
+        for index in line.indices {
+            let c = line[index]
+            if let open = quote {
+                if c == open { quote = nil }
+            } else if c == "\"" || c == "'" {
+                quote = c
+            } else if c == "#" {
+                return line[..<index]
+            }
+        }
+        return line
+    }
+
+    private static func trim(_ text: some StringProtocol) -> String {
+        var text = Substring(text)
+        while let c = text.first, c.isWhitespace { text.removeFirst() }
+        while let c = text.last, c.isWhitespace { text.removeLast() }
+        return String(text)
+    }
+}
