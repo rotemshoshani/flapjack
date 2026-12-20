@@ -2,7 +2,15 @@
 
 A keyboard-driven window manager for macOS. Each workspace is a stack of full-screen windows; splitting is something you ask for.
 
+## Before you install
+
+- **Early and personal.** It has been used on one Mac, with Apple silicon and macOS 26. It is set to allow macOS 14 and later, but nothing older than 26 has been tried, and neither has a second display.
+- **Private macOS calls.** It uses a few that Apple does not document, to identify and focus windows. System Integrity Protection stays on, but a macOS update could break them.
+- **The default signature is weak.** `build.sh` signs without a developer certificate, and tells macOS that any program with the identifier `local.flapjack.windowmanager` counts as Flapjack. That keeps your Accessibility permission when you rebuild, but another program on your Mac could use the same identifier to get that permission, which allows controlling your other apps. To close that, sign with a certificate of your own: `FLAPJACK_SIGN_ID="My Certificate" ./install.sh`
+
 ## Run it
+
+You need Apple's Command Line Tools (`xcode-select --install`).
 
 1. Quit AeroSpace. Flapjack waits while AeroSpace is running, but only checks this when it starts, so do not start AeroSpace while Flapjack is running.
 2. Run `./install.sh`. It builds Flapjack, puts it in Applications and opens it. Run it again after changing the code.
@@ -56,7 +64,7 @@ new_window = "com.apple.finder"   # bundle identifier
 
 A `[[key]]` opens a new window of the app in the workspace you are in, starting the app if needed. Remove one to give the shortcut back to apps.
 
-## Choices the requirements left open
+## Design choices
 
 - **Every workspace starts stacked.** There is no default layout per workspace.
 - **Up and down arrows** are never captured. The halves are left and right, so those keys stay with the app.
@@ -74,8 +82,8 @@ A `[[key]]` opens a new window of the app in the workspace you are in, starting 
 - If Flapjack restarts while an app is hidden (Cmd-H) or minimized, that window reappears in the current workspace, not its old one.
 - A resizable settings window titled after its tab, such as "General", with a working yellow button looks like any other window and joins the stack. So does one with a title in another language, unless SwiftUI labels it. Cmd + Shift + \ floats it.
 - A main window titled just "Settings" when it opens will float. `float = false` in a rule keeps that app stacked.
-- With two displays connected, only the main one is used.
-- Not built: hiding whole apps natively (phase 2), and offering to save a manual float as a rule.
+- With two displays connected, only the main one is used. Not yet tried with a real second display.
+- Not built: hiding whole apps natively, and offering to save a manual float as a rule.
 
 ## Layout of the code
 
@@ -83,3 +91,7 @@ A `[[key]]` opens a new window of the app in the workspace you are in, starting 
 - `Sources/Flapjack`: `WindowManager` applies that to real windows, `ManagedApp` talks to one app, plus `Hotkeys`, `MenuBar` and `ConfigFile`.
 
 For a log of every decision: `open /Applications/Flapjack.app --args --log /tmp/flapjack.log`
+
+## License
+
+[MIT](LICENSE)
