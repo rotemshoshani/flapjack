@@ -1,6 +1,6 @@
 /// All workspaces and every transition between their states.
 public struct WindowModel: Equatable, Codable, Sendable {
-    public static let workspaceNumbers = 1...9
+    public static let workspaceNumbers = 1...10
 
     public private(set) var workspaces: [Int: Workspace] = [:]
     public private(set) var current = 1

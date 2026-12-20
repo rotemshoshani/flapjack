@@ -140,7 +140,7 @@ final class IndicatorView: NSView {
 
     private func width(of part: Part) -> Double {
         switch part {
-        case .number: 18
+        case .number(let number, _): number < 10 ? 18 : 25
         case .icon: Self.iconSize + 4
         default: ceil(text(part)?.size().width ?? 0) + 6
         }
@@ -176,7 +176,7 @@ final class IndicatorView: NSView {
                 continue
             }
             if case .number(_, isCurrent: true) = part {
-                let box = NSRect(x: rect.midX - 8, y: rect.midY - 8, width: 16, height: 16)
+                let box = NSRect(x: rect.minX + 1, y: rect.midY - 8, width: rect.width - 2, height: 16)
                 NSColor.labelColor.withAlphaComponent(0.25).setFill()
                 NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
             }

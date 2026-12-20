@@ -75,4 +75,21 @@ import Testing
         bar.show(model, icon: { _ in nil }, name: { "\($0)" })
         guard case .more(5) = bar.view.parts.last else { Issue.record("expected +5"); return }
     }
+
+    @Test func workspaceTenIsShownLast() {
+        _ = NSApplication.shared
+        var model = WindowModel()
+        model.add(1, to: 9, floating: false, at: .top)
+        model.add(2, to: 1, floating: false, at: .top)
+        model.go(to: 1)
+        model.move(2, to: 10)
+        model.go(to: 10)
+        #expect(model.current == 10)
+        let bar = MenuBar()
+        var numbers: [Int] = []
+        bar.onNumber = { numbers.append($0) }
+        bar.show(model, icon: { _ in nil }, name: { "\($0)" })
+        clickAll(bar.view)
+        #expect(numbers == [9, 10])
+    }
 }

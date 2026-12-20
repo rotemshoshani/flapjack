@@ -18,8 +18,8 @@ Tests: `./test.sh`
 
 | Keys | Action |
 | --- | --- |
-| Cmd + 1–9 | Go to the workspace. Pressed again: next window |
-| Cmd + Shift + 1–9 | Move the focused window there |
+| Cmd + 1–9, 0 | Go to the workspace (0 is workspace 10). Pressed again: next window |
+| Cmd + Shift + 1–9, 0 | Move the focused window there |
 | Cmd + \ | Two-way split on or off |
 | Cmd + Shift + \ | Float or unfloat the focused window |
 | Cmd + left/right | Move between halves, only while split |

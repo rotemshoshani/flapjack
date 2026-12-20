@@ -90,7 +90,7 @@ public struct Config: Equatable, Sendable {
             case (.rule, "float", .bool(let float)): rules[rules.count - 1].float = float
             case (.rule, "workspace", .int(let workspace)):
                 guard WindowModel.workspaceNumbers.contains(workspace) else {
-                    throw Problem(line: number, message: "workspace must be 1 to 9")
+                    throw Problem(line: number, message: "workspace must be 1 to 10")
                 }
                 rules[rules.count - 1].workspace = workspace
             case (.top, "divider_keys", .bool(let on)): dividerKeys = on
@@ -109,7 +109,7 @@ public struct Config: Equatable, Sendable {
                 throw Problem(line: number, message: "\(key) must be text in quotes")
             case (.rule, "float", _), (.top, "divider_keys", _):
                 throw Problem(line: number, message: "\(key) must be true or false")
-            case (.rule, "workspace", _): throw Problem(line: number, message: "workspace must be a number, 1 to 9")
+            case (.rule, "workspace", _): throw Problem(line: number, message: "workspace must be a number, 1 to 10")
             default: throw Problem(line: number, message: "unknown setting \(key)")
             }
         }

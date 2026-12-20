@@ -46,7 +46,7 @@ import Testing
 
     @Test(arguments: [
         ("[[rule]]\nfloat = true", 1, "needs an app"),
-        ("[[rule]]\napp = \"Slack\"\nworkspace = 12", 3, "1 to 9"),
+        ("[[rule]]\napp = \"Slack\"\nworkspace = 11", 3, "1 to 10"),
         ("[[rule]]\napp = Slack", 2, "cannot read"),
         ("[[rule]]\napp = \"Slack\"\nfloat = 1", 3, "true or false"),
         ("flaot = true", 1, "unknown setting"),
