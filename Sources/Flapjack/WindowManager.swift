@@ -332,7 +332,7 @@ final class WindowManager {
         let seen = Set(found.map(\.id))
         for window in windows.values where window.app === app && !seen.contains(window.id) {
             // Windows on another macOS Space are not listed either, so check before dropping one.
-            if !isOnSomeSpace(window.id) { forget(window.id) }
+            if !isOpen(window.id) { forget(window.id) }
         }
         let isFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.pid
         for item in found where item.kind != .ignore {
@@ -398,7 +398,16 @@ final class WindowManager {
 
     // MARK: Following the focus
 
+    /// Not every app says so when a window closes, above all one it keeps to show again later. Left in
+    /// its workspace, that window would open there next time, wherever the user is by then.
+    private func lookForClosedWindows() {
+        let shown = Set(windowOrder())
+        let suspects = windows.values.filter { !shown.contains($0.id) && !isOpen($0.id) }
+        for app in Set(suspects.map(\.app.pid)).compactMap({ apps[$0] }) { scan(app) }
+    }
+
     private func checkFocus() {
+        lookForClosedWindows()
         guard let front = NSWorkspace.shared.frontmostApplication else { return }
         guard let app = apps[front.processIdentifier] else {
             if front.processIdentifier == ProcessInfo.processInfo.processIdentifier, pendingFocus?.id == nil {
@@ -453,10 +462,10 @@ final class WindowManager {
             let minimized: Bool = window.element.get(kAXMinimizedAttribute) ?? false
             DispatchQueue.main.async { [weak self] in
                 guard let self, pendingFocus == nil, windows[previous] === window else { return }
-                if window.app.app.isTerminated || !isOnSomeSpace(previous) {
-                    forget(previous)
-                } else if window.app.app.isHidden || minimized {
+                if window.app.app.isHidden || minimized {
                     park(previous)
+                } else if window.app.app.isTerminated || !isOpen(previous) {
+                    forget(previous)
                 } else {
                     return follow(id)
                 }

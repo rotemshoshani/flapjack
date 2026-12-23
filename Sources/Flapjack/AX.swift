@@ -8,6 +8,8 @@ import StackCore
 private func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
 @_silgen_name("CGSMainConnectionID")
 private func CGSMainConnectionID() -> Int32
+@_silgen_name("CGSGetActiveSpace")
+private func CGSGetActiveSpace(_ connection: Int32) -> UInt64
 @_silgen_name("CGSCopySpacesForWindows")
 private func CGSCopySpacesForWindows(_ connection: Int32, _ mask: Int32, _ windows: CFArray) -> Unmanaged<CFArray>?
 
@@ -65,11 +67,25 @@ extension AXUIElement {
     }
 }
 
-/// False once a window is closed, or kept around by its app but no longer shown anywhere.
-func isOnSomeSpace(_ id: WindowID) -> Bool {
-    guard let spaces = CGSCopySpacesForWindows(CGSMainConnectionID(), 7, [NSNumber(value: id)] as CFArray)
-    else { return false }
-    return CFArrayGetCount(spaces.takeRetainedValue()) > 0
+/// False once a window is closed, also when its app keeps it to show again later.
+/// Hidden and minimized windows count as closed here, so check for those first.
+func isOpen(_ id: WindowID) -> Bool {
+    let connection = CGSMainConnectionID()
+    let spaces = CGSCopySpacesForWindows(connection, 7, [NSNumber(value: id)] as CFArray)?.takeRetainedValue() as? [NSNumber]
+    return isOpen(spaces: (spaces ?? []).map(\.uint64Value), active: CGSGetActiveSpace(connection), isOnScreen: isOnScreen(id))
+}
+
+/// Some closed windows still claim to be on a Space. If that Space is showing and they are not, they
+/// are closed. On any other Space there is no telling, so they count as open.
+func isOpen(spaces: [UInt64], active: UInt64, isOnScreen: Bool) -> Bool {
+    isOnScreen || (!spaces.isEmpty && !spaces.contains(active))
+}
+
+private func isOnScreen(_ id: WindowID) -> Bool {
+    var number = UnsafeRawPointer(bitPattern: UInt(id))
+    guard let list = CFArrayCreate(nil, &number, 1, nil),
+          let info = (CGWindowListCreateDescriptionFromArray(list) as? [[String: Any]])?.first else { return false }
+    return info[kCGWindowIsOnscreen as String] as? Bool ?? false
 }
 
 /// Overlays such as a dictation pill sit above all normal windows on their own layer.
@@ -133,7 +149,7 @@ func normalWindows(of pid: pid_t) -> [WindowID] {
               info[kCGWindowAlpha as String] as? Double ?? 1 > 0,
               let bounds = info[kCGWindowBounds as String] as? [String: Double],
               bounds["Width"] ?? 0 >= 80, bounds["Height"] ?? 0 >= 60,
-              let id = info[kCGWindowNumber as String] as? WindowID, isOnSomeSpace(id) else { return nil }
+              let id = info[kCGWindowNumber as String] as? WindowID, isOpen(id) else { return nil }
         return id
     }
 }
