@@ -14,7 +14,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
     var onNotice: () -> Void = {}
 
     private static let maxIcons = 7
-    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let item: NSStatusItem = {
+        // macOS gives out room from right to left and hides what is left over. Start near the system's own
+        // icons, so that others are hidden first. This is only a default: dragging the item still counts.
+        UserDefaults.standard.register(defaults: ["NSStatusItem Preferred Position Flapjack": 200])
+        return NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    }()
     let view = IndicatorView()
 
     override init() {
@@ -30,6 +35,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             }
         }
         view.onMenu = { [weak self] in self?.showMenu() }
+        followRoom()
     }
 
     private var model = WindowModel()
@@ -50,21 +56,11 @@ final class MenuBar: NSObject, NSMenuDelegate {
             parts = [.text(notice.short)]
             spoken = [notice.short]
         } else {
-            if configProblem != nil { parts.append(.text("⚠︎")) }
+            parts = row(fitting: limit)
             for number in WindowModel.workspaceNumbers where number == model.current || !model[number].isEmpty {
-                let isCurrent = number == model.current
-                parts.append(.number(number, isCurrent: isCurrent))
                 spoken.append("\(number)")
-                guard isCurrent else { continue }
-                let workspace = model[number]
-                let shown = workspace.visible, waiting = workspace.waiting
-                // Stacked, the icons keep their places and only the highlight moves.
-                // Split, the two halves come first, as they are on screen.
-                let row = workspace.split == nil ? workspace.row : shown + waiting
-                let last = row.lastIndex(where: shown.contains) ?? 0
-                let icons = row.dropFirst(max(0, last + 1 - Self.maxIcons)).prefix(Self.maxIcons)
-                parts += icons.map { .icon($0, icon($0), lit: shown.contains($0)) }
-                if row.count > icons.count { parts.append(.more(row.count - icons.count)) }
+                guard number == model.current else { continue }
+                let shown = model[number].visible, waiting = model[number].waiting
                 spoken.append("showing \(shown.map(name).joined(separator: " and ")); waiting \(waiting.map(name).joined(separator: ", "))")
             }
         }
@@ -74,6 +70,96 @@ final class MenuBar: NSObject, NSMenuDelegate {
         view.frame = NSRect(x: 0, y: ((item.button?.bounds.height ?? height) - height) / 2, width: view.width, height: height)
         view.needsDisplay = true
         item.button?.setAccessibilityLabel("Flapjack workspaces: " + spoken.joined(separator: ", "))
+    }
+
+    // MARK: Fitting in
+
+    /// How wide the item may be. macOS hides an item that does not fit beside the notch or the app's
+    /// menus, and a wide one goes first, so this one gets narrower instead.
+    var limit = Double.infinity { didSet { if limit != oldValue { refresh() } } }
+    /// It was hidden even at the width that should have fitted. Stay small until something changes.
+    private var staysSmall = false
+    private var grewAt = Date.distantPast
+    private var isCheckingRoom = false
+
+    /// The widest row that fits: first fewer icons, then no other workspaces, then just the number.
+    private func row(fitting limit: Double) -> [IndicatorView.Part] {
+        let shown = max(1, model.currentWorkspace.visible.count)
+        let choices = (max(3, shown)...Self.maxIcons).reversed().map { (icons: $0, others: true) }
+            + (shown...Self.maxIcons).reversed().map { (icons: $0, others: false) }
+        for choice in choices {
+            let parts = row(maxIcons: choice.icons, others: choice.others)
+            if IndicatorView.width(of: parts) <= limit { return parts }
+        }
+        return row(maxIcons: 0, others: false)
+    }
+
+    private func row(maxIcons: Int, others: Bool) -> [IndicatorView.Part] {
+        var parts: [IndicatorView.Part] = configProblem == nil ? [] : [.text("⚠︎")]
+        for number in WindowModel.workspaceNumbers where number == model.current || (others && !model[number].isEmpty) {
+            parts.append(.number(number, isCurrent: number == model.current))
+            guard number == model.current, maxIcons > 0 else { continue }
+            let workspace = model[number]
+            let shown = workspace.visible
+            // Stacked, the icons keep their places and only the highlight moves.
+            // Split, the two halves come first, as they are on screen.
+            let row = workspace.split == nil ? workspace.row : shown + workspace.waiting
+            let last = row.lastIndex(where: shown.contains) ?? 0
+            let icons = row.dropFirst(max(0, last + 1 - maxIcons)).prefix(maxIcons)
+            parts += icons.map { .icon($0, icon($0), lit: shown.contains($0)) }
+            if row.count > icons.count { parts.append(.more(row.count - icons.count)) }
+        }
+        return parts
+    }
+
+    private func followRoom() {
+        for name in [NSWindow.didMoveNotification, NSWindow.didChangeOcclusionStateNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let self, let window = note.object as? NSWindow, window === item.button?.window else { return }
+                checkRoomSoon()
+            }
+        }
+        // Another app has other menus, so there may be more room now.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, staysSmall else { return }
+            staysSmall = false
+            checkRoomSoon()
+        }
+    }
+
+    /// The menu bar moves things around in several steps, so wait until it is done.
+    private func checkRoomSoon() {
+        guard !isCheckingRoom else { return }
+        isCheckingRoom = true
+        after(0.2) { [weak self] in
+            self?.isCheckingRoom = false
+            self?.checkRoom()
+        }
+    }
+
+    private func checkRoom() {
+        guard let window = item.button?.window, let screen = window.screen else { return }
+        guard window.occlusionState.contains(.visible) else {
+            guard limit > 0 else { return }
+            staysSmall = grewAt.timeIntervalSinceNow > -1.5
+            Log.write("menu bar item hidden at \(item.length) wide, making it small\(staysSmall ? " for now" : "")")
+            limit = 0
+            return
+        }
+        guard !staysSmall else { return }
+        let new = Self.room(upTo: window.frame.maxX, margins: window.frame.width - item.length, notchEnd: screen.auxiliaryTopRightArea.map { Double($0.minX) })
+        guard abs(new - limit) > 1 else { return }
+        if limit == 0 { grewAt = Date() }
+        Log.write("menu bar item may be \(new) wide")
+        limit = new
+    }
+
+    /// How wide the item can be, from its right edge to the notch. Without a notch there is no telling.
+    static func room(upTo right: Double, margins: Double, notchEnd: Double?) -> Double {
+        // macOS keeps this much free beside the notch.
+        notchEnd.map { max(1, right - margins - $0 - 23) } ?? .infinity
     }
 
     private func showMenu() {
@@ -122,7 +208,7 @@ final class IndicatorView: NSView {
     private static let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
     private static let boldFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold)
 
-    private func text(_ part: Part) -> NSAttributedString? {
+    private static func text(_ part: Part) -> NSAttributedString? {
         switch part {
         case .number(let number, let isCurrent):
             return NSAttributedString(string: "\(number)", attributes: [
@@ -138,20 +224,21 @@ final class IndicatorView: NSView {
         }
     }
 
-    private func width(of part: Part) -> Double {
+    private static func width(of part: Part) -> Double {
         switch part {
         case .number(let number, _): number < 10 ? 18 : 25
-        case .icon: Self.iconSize + 4
+        case .icon: iconSize + 4
         default: ceil(text(part)?.size().width ?? 0) + 6
         }
     }
 
-    var width: Double { parts.reduce(Self.padding * 2) { $0 + width(of: $1) } }
+    static func width(of parts: [Part]) -> Double { parts.reduce(padding * 2) { $0 + width(of: $1) } }
+    var width: Double { Self.width(of: parts) }
 
     func placedParts() -> [(Part, NSRect)] {
         var x = Self.padding
         return parts.map { part in
-            let rect = NSRect(x: x, y: 0, width: width(of: part), height: bounds.height)
+            let rect = NSRect(x: x, y: 0, width: Self.width(of: part), height: bounds.height)
             x = rect.maxX
             return (part, rect)
         }
@@ -180,7 +267,7 @@ final class IndicatorView: NSView {
                 NSColor.labelColor.withAlphaComponent(0.25).setFill()
                 NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
             }
-            guard let text = text(part) else { continue }
+            guard let text = Self.text(part) else { continue }
             let size = text.size()
             text.draw(at: NSPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2))
         }

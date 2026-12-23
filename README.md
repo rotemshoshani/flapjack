@@ -37,6 +37,8 @@ Tests: `./test.sh`
 
 The stack is a loop. Each press of the workspace's number goes to the next window, always in the same order, and after the last one comes the first. Holding the number keeps going. The icons in the menu bar show the order and stay in place: the highlight moves one to the right each time, then back to the first. While split, the two visible apps come first.
 
+When the menu bar is full, macOS hides items, starting from the left. Flapjack starts out near the system's icons on the right so that it stays, and gets narrower if there is still no room. Cmd-drag it to move it.
+
 Clicking a window or using Cmd-Tab goes to that window without changing the order. A new window goes just left of the one you were on, so the next press takes you back there. While split, the half you are in moves through the waiting windows and the other half stays put.
 
 Cmd + Q lets the app ask about unsaved work first, and never quits Finder. While Cmd + F is set, apps do not receive it, so it does not open Find.

@@ -92,4 +92,59 @@ import Testing
         clickAll(bar.view)
         #expect(numbers == [9, 10])
     }
+
+    /// What the item shows, as text: numbers, * for the current window, o for others, +n.
+    private func shown(_ bar: MenuBar) -> String {
+        bar.view.parts.map {
+            switch $0 {
+            case .number(let number, _): "\(number)"
+            case .icon(_, _, let lit): lit ? "*" : "o"
+            case .more(let count): "+\(count)"
+            case .text(let text): text
+            }
+        }.joined(separator: " ")
+    }
+
+    @Test func theItemGetsNarrowerWhenRoomIsTight() {
+        _ = NSApplication.shared
+        var model = WindowModel()
+        for id: WindowID in 1...5 { model.add(id, to: 3, floating: false, at: .bottom) }
+        model.add(20, to: 1, floating: false, at: .top)
+        model.add(21, to: 4, floating: false, at: .top)
+        model.go(to: 3)
+        let bar = MenuBar()
+        bar.show(model, icon: { _ in nil }, name: { "\($0)" })
+        #expect(shown(bar) == "1 3 * o o o o 4")
+        bar.limit = 150
+        #expect(shown(bar) == "1 3 * o o +2 4")
+        bar.limit = 110
+        #expect(shown(bar) == "3 * o o +2")
+        bar.limit = 0
+        #expect(shown(bar) == "3")
+        bar.limit = .infinity
+        #expect(shown(bar) == "1 3 * o o o o 4")
+    }
+
+    @Test(arguments: Array(stride(from: 26.0, through: 260, by: 9)))
+    func theItemNeverExceedsTheRoomAndKeepsTheCurrentWindow(limit: Double) {
+        _ = NSApplication.shared
+        var model = WindowModel()
+        for id: WindowID in 1...9 { model.add(id, to: 10, floating: false, at: .bottom) }
+        for number in 1...9 { model.add(WindowID(100 + number), to: number, floating: false, at: .top) }
+        model.go(to: 10)
+        let bar = MenuBar()
+        bar.limit = limit
+        for _ in 0..<9 {
+            bar.show(model, icon: { _ in nil }, name: { "\($0)" })
+            #expect(bar.view.width <= max(limit, 33))
+            #expect(icons(bar).isEmpty || icons(bar).filter(\.lit).count == 1)
+            model.press(10)
+        }
+    }
+
+    @Test func roomIsMeasuredFromTheNotch() {
+        #expect(MenuBar.room(upTo: 1161, margins: 14, notchEnd: 960) == 164)
+        #expect(MenuBar.room(upTo: 970, margins: 14, notchEnd: 960) == 1)
+        #expect(MenuBar.room(upTo: 1161, margins: 14, notchEnd: nil) == .infinity)
+    }
 }
