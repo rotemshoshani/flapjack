@@ -44,7 +44,23 @@ import Testing
         #expect(config.rules.count == 1)
     }
 
+    @Test func readsWorkspaces() throws {
+        #expect(try Config(toml: "[[workspace]]\nnumber = 10\ndisplay = 2").homes == [10: 2])
+        #expect(try Config(toml: "").homes.isEmpty)
+    }
+
+    @Test func theMainDisplayKeepsAWorkspace() throws {
+        let all = (1...10).map { "[[workspace]]\nnumber = \($0)\ndisplay = 2" }
+        #expect(throws: Config.Problem.self) { try Config(toml: all.joined(separator: "\n")) }
+        #expect(try Config(toml: all.dropLast().joined(separator: "\n")).homes.count == 9)
+    }
+
     @Test(arguments: [
+        ("[[workspace]]\nnumber = 10", 1, "needs a number and a display"),
+        ("[[workspace]]\ndisplay = 2", 1, "needs a number and a display"),
+        ("[[workspace]]\nnumber = 0\ndisplay = 2", 2, "1 to 10"),
+        ("[[workspace]]\nnumber = 10\ndisplay = \"left\"", 3, "1 or more"),
+        ("[[workspace]]\nnumber = 10\ndisplay = 2\n[[workspace]]\nnumber = 10\ndisplay = 3", 4, "listed twice"),
         ("[[rule]]\nfloat = true", 1, "needs an app"),
         ("[[rule]]\napp = \"Slack\"\nworkspace = 11", 3, "1 to 10"),
         ("[[rule]]\napp = Slack", 2, "cannot read"),

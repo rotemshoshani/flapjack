@@ -14,6 +14,7 @@ final class Hotkeys {
     private var nextID: UInt32 = 1
     private var splitKeys: [UInt32] = []
     private var configKeys: [UInt32] = []
+    private var tradeKey: UInt32?
     private var appliedKeys: [Config.Key] = []
     private var hold: Timer?
     private var cmdWatch: Timer?
@@ -58,7 +59,17 @@ final class Hotkeys {
 
     func update() {
         updateSplitKeys()
+        updateTradeKey()
         updateConfigKeys()
+    }
+
+    /// With one display there is nothing to trade places with, so apps keep the key.
+    private func updateTradeKey() {
+        let isWanted = manager.model.displays.count > 1
+        guard isWanted != (tradeKey != nil) else { return }
+        tradeKey.map(unregister)
+        let manager = manager
+        tradeKey = isWanted ? register(kVK_ANSI_Backslash, cmdKey | controlKey, "Cmd+Ctrl+\\") { manager.trade() } : nil
     }
 
     private static let letters = [

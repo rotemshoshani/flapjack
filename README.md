@@ -4,7 +4,7 @@ A keyboard-driven window manager for macOS. Each workspace is a stack of full-sc
 
 ## Before you install
 
-- **Early and personal.** It has been used on one Mac, with Apple silicon and macOS 26. It is set to allow macOS 14 and later, but nothing older than 26 has been tried, and neither has a second display.
+- **Early and personal.** It has been used on one Mac, with Apple silicon and macOS 26. It is set to allow macOS 14 and later, but nothing older than 26 has been tried, and neither has a real second display.
 - **Private macOS calls.** It uses a few that Apple does not document, to identify and focus windows. System Integrity Protection stays on, but a macOS update could break them.
 - **The default signature is weak.** `build.sh` signs without a developer certificate, and tells macOS that any program with the identifier `local.flapjack.windowmanager` counts as Flapjack. That keeps your Accessibility permission when you rebuild, but another program on your Mac could use the same identifier to get that permission, which allows controlling your other apps. To close that, sign with a certificate of your own: `FLAPJACK_SIGN_ID="My Certificate" ./install.sh`
 
@@ -30,6 +30,7 @@ Tests: `./test.sh`
 | Cmd + Shift + 1–9, 0 | Move the focused window there |
 | Cmd + \ | Two-way split on or off |
 | Cmd + Shift + \ | Float or unfloat the focused window |
+| Cmd + Ctrl + \ | Trade places with the other display, only while two are connected |
 | Cmd + left/right | Move between halves, only while split |
 | Cmd + Q | Close the window, or quit the app if it was the last one |
 | Cmd + F | New Finder window here (set in the config) |
@@ -42,6 +43,32 @@ When the menu bar is full, macOS hides items, starting from the left. Flapjack s
 Clicking a window or using Cmd-Tab goes to that window without changing the order. A new window goes just left of the one you were on, so the next press takes you back there. While split, the half you are in moves through the waiting windows and the other half stays put.
 
 Cmd + Q lets the app ask about unsaved work first, and never quits Finder. While Cmd + F is set, apps do not receive it, so it does not open Find.
+
+## Two displays
+
+Give a workspace a display of its own in the config and it is always visible there, while the others switch on the main display:
+
+```toml
+[[workspace]]
+number = 10
+display = 2   # 1 = the main display, as set in System Settings; 2 = the next one
+```
+
+With one display connected, or the lid closed, it is a workspace like any other. Without this setting, only the main display is used.
+
+Cmd + Ctrl + \ swaps what the two displays show, so nothing gets covered. The keyboard stays with your workspace:
+
+| You do | Main | Second |
+| --- | --- | --- |
+| Start, working in 3 | **3** | 10 |
+| Cmd + Ctrl + \ | 10 | **3** |
+| Cmd + 1 | **1** | 3 |
+| Cmd + Ctrl + \ | 3 | **1** |
+| Cmd + Ctrl + \ again | **1** | 10 |
+
+Pressing it in either of the two that traded sends both home. So does connecting or disconnecting a display.
+
+A window dragged to the other display joins the workspace showing there. In the menu bar, the workspace on the other display has an outline.
 
 ## Config
 
@@ -84,7 +111,7 @@ A `[[key]]` opens a new window of the app in the workspace you are in, starting 
 - If Flapjack restarts while an app is hidden (Cmd-H) or minimized, that window reappears in the current workspace, not its old one.
 - A resizable settings window titled after its tab, such as "General", with a working yellow button looks like any other window and joins the stack. So does one with a title in another language, unless SwiftUI labels it. Cmd + Shift + \ floats it.
 - A main window titled just "Settings" when it opens will float. `float = false` in a rule keeps that app stacked.
-- With two displays connected, only the main one is used. Not yet tried with a real second display.
+- Two displays have only been tried with a simulated second one. Three or more should follow the same rules, but the trade key only uses the main one and one other.
 - Not built: hiding whole apps natively, and offering to save a manual float as a rule.
 
 ## Layout of the code

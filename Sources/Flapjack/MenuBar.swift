@@ -57,7 +57,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             spoken = [notice.short]
         } else {
             parts = row(fitting: limit)
-            for number in WindowModel.workspaceNumbers where number == model.current || !model[number].isEmpty {
+            for number in WindowModel.workspaceNumbers where isListed(number) {
                 spoken.append("\(number)")
                 guard number == model.current else { continue }
                 let shown = model[number].visible, waiting = model[number].waiting
@@ -94,10 +94,13 @@ final class MenuBar: NSObject, NSMenuDelegate {
         return row(maxIcons: 0, others: false)
     }
 
+    /// Empty workspaces are left out, unless you are looking at them.
+    private func isListed(_ number: Int) -> Bool { !model[number].isEmpty || model.shown.contains(number) }
+
     private func row(maxIcons: Int, others: Bool) -> [IndicatorView.Part] {
         var parts: [IndicatorView.Part] = configProblem == nil ? [] : [.text("⚠︎")]
-        for number in WindowModel.workspaceNumbers where number == model.current || (others && !model[number].isEmpty) {
-            parts.append(.number(number, isCurrent: number == model.current))
+        for number in WindowModel.workspaceNumbers where number == model.current || (others && isListed(number)) {
+            parts.append(.number(number, number == model.current ? .current : model.shown.contains(number) ? .showing : .hidden))
             guard number == model.current, maxIcons > 0 else { continue }
             let workspace = model[number]
             let shown = workspace.visible
@@ -141,6 +144,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     private func checkRoom() {
         guard let window = item.button?.window, let screen = window.screen else { return }
+        // The item is the same in every menu bar, so the one with the notch decides.
+        if screen.auxiliaryTopRightArea == nil, NSScreen.screens.contains(where: { $0.auxiliaryTopRightArea != nil }) { return }
         guard window.occlusionState.contains(.visible) else {
             guard limit > 0 else { return }
             staysSmall = grewAt.timeIntervalSinceNow > -1.5
@@ -193,8 +198,11 @@ final class MenuBar: NSObject, NSMenuDelegate {
 }
 
 final class IndicatorView: NSView {
+    /// The workspace in use, one that is showing on another display, or one that is not showing.
+    enum NumberStyle { case current, showing, hidden }
+
     enum Part {
-        case number(Int, isCurrent: Bool)
+        case number(Int, NumberStyle)
         case icon(WindowID, NSImage?, lit: Bool)
         case more(Int)
         case text(String)
@@ -210,9 +218,9 @@ final class IndicatorView: NSView {
 
     private static func text(_ part: Part) -> NSAttributedString? {
         switch part {
-        case .number(let number, let isCurrent):
+        case .number(let number, let style):
             return NSAttributedString(string: "\(number)", attributes: [
-                .font: isCurrent ? Self.boldFont : Self.font, .foregroundColor: NSColor.labelColor,
+                .font: style == .current ? Self.boldFont : Self.font, .foregroundColor: NSColor.labelColor,
             ])
         case .more(let count):
             return NSAttributedString(string: "+\(count)", attributes: [
@@ -262,10 +270,15 @@ final class IndicatorView: NSView {
                 image?.draw(in: square, from: .zero, operation: .sourceOver, fraction: lit ? 1 : 0.35)
                 continue
             }
-            if case .number(_, isCurrent: true) = part {
+            if case .number(_, let style) = part, style != .hidden {
                 let box = NSRect(x: rect.minX + 1, y: rect.midY - 8, width: rect.width - 2, height: 16)
-                NSColor.labelColor.withAlphaComponent(0.25).setFill()
-                NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
+                if style == .current {
+                    NSColor.labelColor.withAlphaComponent(0.25).setFill()
+                    NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
+                } else {
+                    NSColor.labelColor.withAlphaComponent(0.5).setStroke()
+                    NSBezierPath(roundedRect: box.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4).stroke()
+                }
             }
             guard let text = Self.text(part) else { continue }
             let size = text.size()

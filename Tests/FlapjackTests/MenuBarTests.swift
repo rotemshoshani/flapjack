@@ -147,4 +147,23 @@ import Testing
         #expect(MenuBar.room(upTo: 970, margins: 14, notchEnd: 960) == 1)
         #expect(MenuBar.room(upTo: 1161, margins: 14, notchEnd: nil) == .infinity)
     }
+
+    @Test func theOtherDisplaysWorkspaceIsOutlined() {
+        _ = NSApplication.shared
+        var model = WindowModel()
+        model.add(1, to: 1, floating: false, at: .top)
+        model.add(2, to: 3, floating: false, at: .top)
+        model.go(to: 3)
+        func styles() -> [Int: IndicatorView.NumberStyle] {
+            let bar = MenuBar()
+            bar.show(model, icon: { _ in nil }, name: { "\($0)" })
+            return Dictionary(uniqueKeysWithValues: bar.view.parts.compactMap {
+                if case .number(let number, let style) = $0 { (number, style) } else { nil }
+            })
+        }
+        #expect(styles() == [1: .hidden, 3: .current])
+        model.displays.setHomes([10: 2])
+        model.displays.connect(count: 2)
+        #expect(styles() == [1: .hidden, 3: .current, 10: .showing]) // even while it is empty
+    }
 }

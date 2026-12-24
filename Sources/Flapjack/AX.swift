@@ -8,8 +8,8 @@ import StackCore
 private func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
 @_silgen_name("CGSMainConnectionID")
 private func CGSMainConnectionID() -> Int32
-@_silgen_name("CGSGetActiveSpace")
-private func CGSGetActiveSpace(_ connection: Int32) -> UInt64
+@_silgen_name("CGSCopyManagedDisplaySpaces")
+private func CGSCopyManagedDisplaySpaces(_ connection: Int32) -> Unmanaged<CFArray>?
 @_silgen_name("CGSCopySpacesForWindows")
 private func CGSCopySpacesForWindows(_ connection: Int32, _ mask: Int32, _ windows: CFArray) -> Unmanaged<CFArray>?
 
@@ -72,13 +72,19 @@ extension AXUIElement {
 func isOpen(_ id: WindowID) -> Bool {
     let connection = CGSMainConnectionID()
     let spaces = CGSCopySpacesForWindows(connection, 7, [NSNumber(value: id)] as CFArray)?.takeRetainedValue() as? [NSNumber]
-    return isOpen(spaces: (spaces ?? []).map(\.uint64Value), active: CGSGetActiveSpace(connection), isOnScreen: isOnScreen(id))
+    return isOpen(spaces: (spaces ?? []).map(\.uint64Value), showing: showingSpaces(connection), isOnScreen: isOnScreen(id))
 }
 
 /// Some closed windows still claim to be on a Space. If that Space is showing and they are not, they
 /// are closed. On any other Space there is no telling, so they count as open.
-func isOpen(spaces: [UInt64], active: UInt64, isOnScreen: Bool) -> Bool {
-    isOnScreen || (!spaces.isEmpty && !spaces.contains(active))
+func isOpen(spaces: [UInt64], showing: Set<UInt64>, isOnScreen: Bool) -> Bool {
+    isOnScreen || (!spaces.isEmpty && showing.isDisjoint(with: spaces))
+}
+
+/// Each display shows a Space of its own.
+private func showingSpaces(_ connection: Int32) -> Set<UInt64> {
+    let displays = CGSCopyManagedDisplaySpaces(connection)?.takeRetainedValue() as? [[String: Any]] ?? []
+    return Set(displays.compactMap { ($0["Current Space"] as? [String: Any])?["id64"] as? UInt64 })
 }
 
 private func isOnScreen(_ id: WindowID) -> Bool {
@@ -106,6 +112,13 @@ private typealias PostEventRecord = @convention(c) (UnsafeMutableRawPointer, Uns
 private let skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
 private let setFrontProcess = dlsym(skyLight, "_SLPSSetFrontProcessWithOptions").map { unsafeBitCast($0, to: SetFrontProcess.self) }
 private let postEventRecord = dlsym(skyLight, "SLPSPostEventRecordTo").map { unsafeBitCast($0, to: PostEventRecord.self) }
+
+/// Takes the keyboard away from every other app. macOS may ignore an app that merely asks for it.
+func takeKeyboard() {
+    var process = ProcessSerialNumber()
+    if GetProcessForPID(getpid(), &process) == noErr, let setFrontProcess { _ = setFrontProcess(&process, 0, 0x200) }
+    NSApp.activate()
+}
 
 /// Gives the keyboard to exactly this window, without changing which window covers which.
 ///

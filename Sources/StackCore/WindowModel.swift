@@ -3,7 +3,20 @@ public struct WindowModel: Equatable, Codable, Sendable {
     public static let workspaceNumbers = 1...10
 
     public private(set) var workspaces: [Int: Workspace] = [:]
-    public private(set) var current = 1
+    /// The workspace in use, on whichever display it is.
+    public private(set) var current = 1 {
+        didSet {
+            // The previous one too: a layout saved by an older version does not have it in the list.
+            guard current != oldValue else { return }
+            recent = [current, oldValue] + others(than: current).filter { $0 != oldValue }
+        }
+    }
+    /// Workspaces by last use, the current one first. Missing in layouts saved by older versions.
+    private var recent: [Int]?
+    public var displays = Displays()
+
+    /// The displays are looked up afresh each time, not saved.
+    private enum CodingKeys: CodingKey { case workspaces, current, recent }
 
     public init() {}
 
@@ -19,6 +32,45 @@ public struct WindowModel: Equatable, Codable, Sendable {
 
     public func isFloating(_ id: WindowID) -> Bool {
         workspaces.values.contains { $0.floating.contains(id) }
+    }
+
+    // MARK: Displays
+
+    private func others(than number: Int) -> [Int] { (recent ?? []).filter { $0 != number } }
+
+    /// The workspace showing on a display: the last one used of those that live there.
+    /// nil if none do, which leaves that display alone.
+    public func shown(on display: Int) -> Int? {
+        let residents = Self.workspaceNumbers.filter { displays.display(of: $0) == display }
+        return ([current] + others(than: current)).first(where: residents.contains) ?? residents.first
+    }
+
+    /// What every display shows. The current workspace is always among them.
+    public var shown: [Int] { (1...displays.count).compactMap(shown) }
+
+    /// Swaps what this display and the other one show, so that nothing gets covered. The keyboard
+    /// stays with the current workspace. Doing it again from either of the two sends both home.
+    /// Returns false when there is only one display.
+    @discardableResult
+    public mutating func trade() -> Bool {
+        guard displays.count > 1 else { return false }
+        let old = displays.trade
+        let comesHere: Int?
+        if let old, current == old.guest || current == old.host {
+            comesHere = current == old.guest ? old.host : old.guest
+            displays.trade = nil
+        } else if displays.display(of: current) == 1 {
+            let display = old?.display ?? 2
+            comesHere = shown(on: display)
+            displays.trade = .init(guest: current, display: display, host: old.map(\.host) ?? comesHere)
+        } else {
+            guard let guest = shown(on: 1) else { return false }
+            comesHere = guest
+            displays.trade = .init(guest: guest, display: displays.display(of: current), host: current)
+        }
+        // So that each of the two shows up where the other one was.
+        if let comesHere { recent = [current, comesHere] + others(than: current).filter { $0 != comesHere } }
+        return true
     }
 
     // MARK: Workspaces

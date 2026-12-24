@@ -24,6 +24,8 @@ public struct Config: Equatable, Sendable {
     }
 
     public var rules: [Rule] = []
+    /// Workspaces that live on another display than the main one.
+    public var homes: [Int: Int] = [:]
     public var keys: [Key] = []
     /// Cmd + Shift + left/right moves the divider while split.
     public var dividerKeys = false
@@ -45,14 +47,25 @@ public struct Config: Equatable, Sendable {
     }
 
     public init(toml: String) throws {
-        enum Section { case top, rule, key }
+        enum Section { case top, rule, key, workspace }
         var section = Section.top, sectionLine = 0
+        var workspace: Int?, display: Int?
 
         func finishSection() throws {
             switch section {
             case .top: break
             case .rule:
                 if rules.last!.app.isEmpty { throw Problem(line: sectionLine, message: "this rule needs an app") }
+            case .workspace:
+                guard let workspace, let display else {
+                    throw Problem(line: sectionLine, message: "this workspace needs a number and a display")
+                }
+                if homes.updateValue(display, forKey: workspace) != nil {
+                    throw Problem(line: sectionLine, message: "workspace \(workspace) is listed twice")
+                }
+                if WindowModel.workspaceNumbers.allSatisfy({ homes[$0] ?? 1 != 1 }) {
+                    throw Problem(line: sectionLine, message: "display 1 needs at least one workspace")
+                }
             case .key:
                 if keys.last!.key.isEmpty { throw Problem(line: sectionLine, message: "this key needs a press") }
                 if keys.last!.newWindow.isEmpty { throw Problem(line: sectionLine, message: "this key needs a new_window") }
@@ -73,7 +86,10 @@ public struct Config: Equatable, Sendable {
                 case "[[key]]":
                     section = .key
                     keys.append(Key(key: "", shift: false, newWindow: ""))
-                default: throw Problem(line: number, message: "expected [[rule]] or [[key]], found \(line)")
+                case "[[workspace]]":
+                    section = .workspace
+                    (workspace, display) = (nil, nil)
+                default: throw Problem(line: number, message: "expected [[rule]], [[workspace]] or [[key]], found \(line)")
                 }
                 sectionLine = number
                 continue
@@ -93,6 +109,10 @@ public struct Config: Equatable, Sendable {
                     throw Problem(line: number, message: "workspace must be 1 to 10")
                 }
                 rules[rules.count - 1].workspace = workspace
+            case (.workspace, "number", .int(let value)) where WindowModel.workspaceNumbers.contains(value): workspace = value
+            case (.workspace, "display", .int(let value)) where value >= 1: display = value
+            case (.workspace, "number", _): throw Problem(line: number, message: "number must be 1 to 10")
+            case (.workspace, "display", _): throw Problem(line: number, message: "display must be 1 or more; 1 is the main one")
             case (.top, "divider_keys", .bool(let on)): dividerKeys = on
             case (.top, "at_start", .string(let command)): atStart = command.isEmpty ? nil : command
             case (.key, "press", .string(let press)):

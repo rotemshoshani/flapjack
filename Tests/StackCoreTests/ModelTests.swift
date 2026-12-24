@@ -298,9 +298,10 @@ private func cycle(_ stack: [WindowID]) -> [WindowID] {
         var m = WindowModel()
         var alive: Set<WindowID> = []
         var next: WindowID = 1
+        m.displays.setHomes([3: 2])
         for step in 0..<20_000 {
             let some = alive.randomElement(using: &rng)
-            switch Int.random(in: 0..<11, using: &rng) {
+            switch Int.random(in: 0..<13, using: &rng) {
             case 0, 1:
                 if alive.count < 12 {
                     m.add(next, to: .random(in: 1...3, using: &rng), floating: .random(using: &rng), at: [.top, .behind, .bottom].randomElement(using: &rng)!)
@@ -313,8 +314,18 @@ private func cycle(_ stack: [WindowID]) -> [WindowID] {
             case 6: m.toggleSplit()
             case 7: m.nudgeDivider(by: 0.05)
             case 8: m.focusSide(Bool.random(using: &rng) ? .left : .right)
+            case 9:
+                let before = m.current
+                let traded = m.trade()
+                try #require(traded == (m.displays.count > 1), "step \(step)")
+                try #require(m.current == before, "step \(step)")
+            case 10: if step % 5 == 0 { m.displays.connect(count: .random(in: 1...3, using: &rng)) }
             default: m.press(.random(in: 1...3, using: &rng))
             }
+            // Displays 1 and 2 always show one workspace each, never the same, one being the current.
+            // Nothing lives on display 3.
+            try #require(m.shown.count == min(m.displays.count, 2) && Set(m.shown).count == m.shown.count, "step \(step)")
+            try #require(m.shown.contains(m.current), "step \(step)")
             let listed = m.workspaces.values.flatMap { $0.stack + $0.floating }
             try #require(listed.count == alive.count && Set(listed) == alive, "step \(step)")
             for w in m.workspaces.values {
@@ -352,6 +363,133 @@ private func cycle(_ stack: [WindowID]) -> [WindowID] {
         var m = model([chrome, code, slack]); m.toggleSplit(); m.focusSide(.right)
         let copy = try JSONDecoder().decode(WindowModel.self, from: JSONEncoder().encode(m))
         #expect(copy == m)
+    }
+}
+
+@Suite struct DisplayTests {
+    /// Workspaces 1 to 4 and 10 in use, 10 living on the second display.
+    private func twoDisplays(at current: Int = 3) -> WindowModel {
+        var m = WindowModel()
+        for number in [1, 2, 3, 4, 10] { m.add(WindowID(number), to: number, floating: false, at: .top) }
+        m.displays.setHomes([10: 2])
+        m.displays.connect(count: 2)
+        m.go(to: current)
+        return m
+    }
+
+    @Test func tenStaysOnTheSecondDisplay() {
+        var m = twoDisplays()
+        #expect(m.shown == [3, 10])
+        m.press(1)
+        #expect(m.shown == [1, 10])
+        m.press(10)
+        #expect(m.shown == [1, 10] && m.current == 10)
+        m.press(2)
+        #expect(m.shown == [2, 10] && m.current == 2)
+    }
+
+    /// The table in the README, row by row.
+    @Test func trading() {
+        var m = twoDisplays()
+        m.trade()
+        #expect(m.shown == [10, 3] && m.current == 3)
+        m.press(1)
+        #expect(m.shown == [1, 3] && m.current == 1)
+        m.trade()
+        #expect(m.shown == [3, 1] && m.current == 1)
+        m.trade()
+        #expect(m.shown == [1, 10] && m.current == 1)
+        #expect(m.displays.trade == nil)
+    }
+
+    @Test func tradingFromTheSecondDisplay() {
+        var m = twoDisplays()
+        m.go(to: 10)
+        m.trade()
+        #expect(m.shown == [10, 3] && m.current == 10)
+        m.trade()
+        #expect(m.shown == [3, 10] && m.current == 10)
+    }
+
+    @Test func tenSendsBothHomeFromAnywhere() {
+        var m = twoDisplays()
+        m.trade()
+        m.press(1)
+        m.press(10)
+        #expect(m.shown == [10, 3])
+        m.trade()
+        #expect(m.shown == [3, 10] && m.current == 10)
+    }
+
+    @Test func aVisitingWorkspaceIsReachedWhereItIs() {
+        var m = twoDisplays()
+        m.trade(); m.press(1); m.press(3)
+        #expect(m.shown == [1, 3] && m.current == 3)
+    }
+
+    @Test func tradingWithADisplayNothingLivesOn() {
+        var m = twoDisplays()
+        m.displays.setHomes([:])
+        #expect(m.shown == [3])
+        m.go(to: 1); m.go(to: 3)
+        m.trade()
+        #expect(m.shown == [1, 3] && m.current == 3)
+        m.trade()
+        #expect(m.shown == [3])
+    }
+
+    @Test func oneDisplayHasNothingToTradeWith() {
+        var m = twoDisplays()
+        m.displays.connect(count: 1)
+        let before = m
+        let traded = m.trade()
+        #expect(!traded)
+        #expect(m == before && m.shown == [3])
+    }
+
+    @Test func unpluggingAndPluggingIn() {
+        for current in [3, 10] {
+            var m = twoDisplays(at: 3)
+            m.go(to: current)
+            m.displays.connect(count: 1)
+            #expect(m.shown == [current])
+            m.press(10); m.press(current)
+            m.displays.connect(count: 2)
+            #expect(m.shown == [3, 10] && m.current == current)
+        }
+    }
+
+    @Test func unpluggingDuringATradeStartsClean() {
+        for current in [3, 1, 10] {
+            var m = twoDisplays()
+            m.trade()
+            m.press(current == 3 ? 1 : current)
+            if current == 3 { m.press(3) }
+            m.displays.connect(count: 1)
+            #expect(m.shown == [current])
+            m.displays.connect(count: 2)
+            #expect(m.shown.last == 10 && m.current == current)
+        }
+    }
+
+    @Test func aSplitTravelsAlong() {
+        var m = twoDisplays()
+        m.add(50, to: 3, floating: false, at: .top)
+        m.toggleSplit()
+        let before = m[3]
+        m.trade()
+        #expect(m[3] == before && m[3].split != nil)
+    }
+
+    @Test func opensLayoutsSavedByOlderVersions() throws {
+        let old = #"{"current":3,"workspaces":{"3":{"activeSide":"left","stack":[31708,49],"rowStart":31708,"floating":[68],"floatFocused":false,"ratio":0.5},"10":{"activeSide":"left","stack":[7],"rowStart":7,"floating":[],"floatFocused":false,"ratio":0.5}}}"#
+        var m = try JSONDecoder().decode(WindowModel.self, from: Data(old.utf8))
+        #expect(m.current == 3 && m[3].stack == [31708, 49] && m[3].floating == [68])
+        m.displays.setHomes([10: 2])
+        m.displays.connect(count: 2)
+        #expect(m.shown == [3, 10])
+        m.press(10)
+        #expect(m.shown == [3, 10])
     }
 }
 

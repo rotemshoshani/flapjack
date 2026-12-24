@@ -12,6 +12,9 @@ final class WindowManager {
         let app: ManagedApp
         /// Where it goes when floating.
         var floatFrame: CGRect
+        /// The display it was last placed on.
+        var display: Int?
+        var isDragged = false
         var placement: Placement?
         /// Whether that placement was as a floating window.
         var placedFloating = false
@@ -32,6 +35,14 @@ final class WindowManager {
             self.app = app
             floatFrame = found.frame
         }
+    }
+
+    private struct Display: Equatable {
+        var id: CGDirectDisplayID
+        /// In the coordinates Accessibility uses, from the top left of the main display.
+        var frame: CGRect
+        /// Without the menu bar and the Dock.
+        var area: CGRect
     }
 
     private enum Placement: Equatable { case hidden(HidingSpot), shown(CGRect) }
@@ -63,16 +74,19 @@ final class WindowManager {
     private var isStepping = false
     private var inNativeFullScreen = false
     private var isStarting = true
+    private var ignoreDragsUntil = Date.distantPast
     private var movedWindows: Set<WindowID> = []
-    private var area = CGRect.zero
+    /// The main one first, then from left to right.
+    private var displays: [Display] = []
     private var hidingSpot = HidingSpot(screen: .zero, side: .right)
 
     // MARK: Start and stop
 
     func start(config: Config) {
         self.config = config
-        measureScreen()
         restoreState()
+        model.displays.setHomes(config.homes)
+        measureScreen()
 
         let center = NSWorkspace.shared.notificationCenter
         func on(_ name: Notification.Name, _ handle: @escaping (NSRunningApplication) -> Void) {
@@ -114,7 +128,7 @@ final class WindowManager {
         let group = DispatchGroup()
         for window in windows.values {
             guard case .hidden = window.placement else { continue }
-            let frame = model.isFloating(window.id) ? window.floatFrame : area
+            let frame = model.isFloating(window.id) ? window.floatFrame : area(of: window)
             window.latest.withLock { $0 += 1 }
             window.app.queue.async(group: group) { _ = window.app.place(window.element, at: frame) }
         }
@@ -146,11 +160,14 @@ final class WindowManager {
     }
 
     func toggleFloat() {
+        let area = area(of: model.current) // not inside, where the model is being changed
         act { model, id in
             let floating = !model.isFloating(id)
             self.windows[id]?.undecidedUntil = .distantPast
-            if floating, let window = self.windows[id], !self.isUsable(window.floatFrame) || self.fills(window.floatFrame.size) {
-                window.floatFrame = self.centered(window.floatFrame.size)
+            if floating, let window = self.windows[id] {
+                if !self.isUsable(window.floatFrame, in: area) || self.fills(window.floatFrame.size, area) {
+                    window.floatFrame = self.centered(window.floatFrame.size, in: area)
+                }
             }
             if !floating { self.windows[id]?.checkedFit = false }
             model.setFloating(id, floating)
@@ -216,6 +233,13 @@ final class WindowManager {
         commit(focus: .always)
     }
 
+    /// Swaps what this display and the other one show.
+    func trade() {
+        guard !inNativeFullScreen, model.trade() else { return NSSound.beep() }
+        Log.write("trade -> \(describe())")
+        commit(focus: .always)
+    }
+
     func focusSide(_ side: Side) {
         model.focusSide(side)
         commit(focus: .always)
@@ -245,6 +269,7 @@ final class WindowManager {
     func reload(_ new: Config) {
         let old = config
         config = new
+        model.displays.setHomes(new.homes)
         defer { Log.write("config applied -> \(describe())") }
         for (id, window) in windows {
             let app = window.app.app
@@ -358,7 +383,9 @@ final class WindowManager {
         let window = Window(item, app: app)
         windows[item.id] = window
         if Log.file != nil { app.queue.async { Log.write("\(item.id) \(app.name): \(item.kind), \(app.describe(item.element))") } }
-        if !isUsable(window.floatFrame) { window.floatFrame = centered(window.floatFrame.size) }
+        if !displays.contains(where: { isUsable(window.floatFrame, in: $0.area) }) {
+            window.floatFrame = centered(window.floatFrame.size, in: mainArea)
+        }
         if model.workspace(of: item.id) != nil { return } // remembered from last time
 
         let rule = config.rule(name: app.app.localizedName, bundleID: app.app.bundleIdentifier)
@@ -383,7 +410,7 @@ final class WindowManager {
         let floating = home?.floating ?? rule.float.map { $0 } ?? (item.kind == .float)
         if rule.float != nil || home != nil { window.checkedFit = true }
         if rule.float == nil, home == nil, !floating { window.undecidedUntil = Date().addingTimeInterval(2) }
-        if wanted != nil, floating { window.floatFrame = centered(window.floatFrame.size) }
+        if wanted != nil, floating { window.floatFrame = centered(window.floatFrame.size, in: area(of: number)) }
         if let home {
             // Coming back from hidden or minimized. Several may return at once, to several
             // workspaces; the one that gets the focus then comes to the top and takes you along.
@@ -496,7 +523,7 @@ final class WindowManager {
             }
         } else {
             // Empty workspace: take the keyboard ourselves, so typing does not go to a window you cannot see.
-            NSApp.activate()
+            takeKeyboard()
         }
         after(0.1) { [weak self] in self?.checkFocus() }
         after(0.55) { [weak self] in self?.checkFocus() }
@@ -560,7 +587,22 @@ final class WindowManager {
     /// Makes the screen match the model.
     func commit(focus: FocusMode = .ifChanged) {
         guard !isStarting else { return }
-        let workspace = model.currentWorkspace
+        let shown = model.shown
+        for number in shown { layOut(number) }
+        for (number, other) in model.workspaces where !shown.contains(number) {
+            for id in other.stack + other.floating { hide(id) }
+        }
+
+        let target = model.currentWorkspace.focus
+        if focus == .always || (focus == .ifChanged && target != lastFocus && !inNativeFullScreen) {
+            requestFocus(target)
+        }
+        onChange()
+        saveState()
+    }
+
+    private func layOut(_ number: Int) {
+        let workspace = model[number], area = area(of: number), display = model.displays.display(of: number)
 
         if let split = workspace.split, let left = windows[split.left], let right = windows[split.right] {
             let halves = Layout.halves(of: area, ratio: workspace.ratio, minLeft: left.minWidth, minRight: right.minWidth)
@@ -568,24 +610,31 @@ final class WindowManager {
             place(right, .shown(halves.right))
             for id in workspace.waiting { hide(id) }
         } else {
-            for id in workspace.stack { windows[id].map { place($0, .shown(area)) } }
+            let covering = number == model.current ? [] : windowsCoveringTop(of: workspace)
+            for id in workspace.stack {
+                if covering.contains(id) { hide(id) } else { windows[id].map { place($0, .shown(area)) } }
+            }
         }
         for id in workspace.floating {
             guard let window = windows[id] else { continue }
-            // Leave a floating window where the user put it; only bring it back from hiding.
-            if window.placedFloating, case .shown = window.placement { continue }
+            if window.display != display {
+                if !isUsable(window.floatFrame, in: area) {
+                    window.floatFrame = centered(window.floatFrame.size, in: area)
+                    window.placement = nil
+                }
+            } else if window.placedFloating, case .shown = window.placement {
+                continue // Leave a floating window where the user put it; only bring it back from hiding.
+            }
             place(window, .shown(window.floatFrame))
         }
-        for (number, other) in model.workspaces where number != model.current {
-            for id in other.stack + other.floating { hide(id) }
-        }
+        for id in workspace.stack + workspace.floating { windows[id]?.display = display }
+    }
 
-        let target = workspace.focus
-        if focus == .always || (focus == .ifChanged && target != lastFocus && !inNativeFullScreen) {
-            requestFocus(target)
-        }
-        onChange()
-        saveState()
+    /// Going to a workspace brings its top window to the front. On a display that is only being
+    /// looked at nothing does, so windows that are in front of the top one have to hide.
+    private func windowsCoveringTop(of workspace: Workspace) -> Set<WindowID> {
+        guard workspace.stack.count > 1, let top = workspace.stack.first else { return [] }
+        return Set(windowOrder().prefix { $0 != top }).intersection(workspace.stack)
     }
 
     private func hide(_ id: WindowID) {
@@ -630,7 +679,8 @@ final class WindowManager {
             // It will not grow to fill the screen: a fixed-size window that did not say so.
             if actual.width < target.width * 0.75 || actual.height < target.height * 0.75 {
                 Log.write("\(window.id) \(window.app.name) will not resize, floating it")
-                if !isUsable(window.floatFrame) { window.floatFrame = centered(actual.size) }
+                let area = area(of: window)
+                if !isUsable(window.floatFrame, in: area) { window.floatFrame = centered(actual.size, in: area) }
                 model.setFloating(window.id, true)
                 return commit()
             }
@@ -644,6 +694,8 @@ final class WindowManager {
 
     /// The user dragged or resized something. Floating windows keep it; stacked ones go back.
     private func windowMoved(_ id: WindowID) {
+        // macOS moves windows too, above all when displays come and go. Only a held button is the user.
+        if NSEvent.pressedMouseButtons != 0, Date() > ignoreDragsUntil { windows[id]?.isDragged = true }
         guard movedWindows.insert(id).inserted else { return }
         after(0.3) { [weak self] in
             guard let self else { return }
@@ -684,8 +736,11 @@ final class WindowManager {
     }
 
     private func windowLanded(_ window: Window, _ frame: CGRect?, fullScreen: Bool) {
+        let wasDragged = window.isDragged
+        window.isDragged = false
         guard windows[window.id] === window, let frame, case .shown = window.placement else { return }
         if fullScreen { return scan(window.app) }
+        if wasDragged, drop(window, at: frame) { return }
         if model.isFloating(window.id) {
             window.floatFrame = frame
             return
@@ -697,44 +752,78 @@ final class WindowManager {
         place(window, placement)
     }
 
-    // MARK: Screen
+    /// A window dragged to another display joins the workspace showing there.
+    private func drop(_ window: Window, at frame: CGRect) -> Bool {
+        func overlap(_ display: Display) -> Double {
+            let shared = display.frame.intersection(frame)
+            return shared.isNull ? 0 : shared.width * shared.height
+        }
+        guard let index = displays.indices.max(by: { overlap(displays[$0]) < overlap(displays[$1]) }),
+              let from = model.workspace(of: window.id), index + 1 != model.displays.display(of: from),
+              let to = model.shown(on: index + 1) else { return false }
+        window.floatFrame = frame
+        window.display = index + 1
+        model.move(window.id, to: to)
+        model.focus(window.id)
+        Log.write("dropped \(window.id) on display \(index + 1) -> \(describe())")
+        commit(focus: .always)
+        return true
+    }
+
+    // MARK: Displays
 
     private func screenChanged() {
         measureScreen()
+        ignoreDragsUntil = Date().addingTimeInterval(3)
         for window in windows.values {
             window.placement = nil
-            if !isUsable(window.floatFrame) { window.floatFrame = centered(window.floatFrame.size) }
+            window.display = nil
         }
-        Log.write("screen is now \(area)")
+        Log.write("displays are now \(displays.map(\.area)) -> \(describe())")
         commit(focus: .never)
     }
 
-    /// Accessibility counts from the top left; AppKit from the bottom left.
-    private func measureScreen() {
-        guard let screen = NSScreen.screens.first else { return }
-        let visible = screen.visibleFrame
-        area = CGRect(x: visible.minX, y: screen.frame.maxY - visible.maxY, width: visible.width, height: visible.height)
-        func flipped(_ other: NSScreen) -> CGRect {
-            CGRect(x: other.frame.minX, y: screen.frame.maxY - other.frame.maxY, width: other.frame.width, height: other.frame.height)
-        }
-        hidingSpot = Layout.hidingSpot(on: flipped(screen), others: NSScreen.screens.dropFirst().map(flipped))
+    private var mainArea: CGRect { displays.first?.area ?? .zero }
+
+    private func area(of workspace: Int) -> CGRect {
+        let index = model.displays.display(of: workspace) - 1
+        return displays.indices.contains(index) ? displays[index].area : mainArea
     }
 
-    private func isUsable(_ frame: CGRect) -> Bool {
+    private func area(of window: Window) -> CGRect { model.workspace(of: window.id).map(area) ?? mainArea }
+
+    /// Accessibility counts from the top left; AppKit from the bottom left.
+    private func measureScreen() {
+        let screens = NSScreen.screens
+        guard let main = screens.first else { return }
+        func flipped(_ frame: CGRect) -> CGRect {
+            CGRect(x: frame.minX, y: main.frame.maxY - frame.maxY, width: frame.width, height: frame.height)
+        }
+        let others = screens.dropFirst().sorted { ($0.frame.minX, $0.frame.minY) < ($1.frame.minX, $1.frame.minY) }
+        let new = ([main] + others).map { screen in
+            let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+            return Display(id: id ?? 0, frame: flipped(screen.frame), area: flipped(screen.visibleFrame))
+        }
+        if new.map(\.id) != displays.map(\.id) { model.displays.connect(count: new.count) }
+        displays = new
+        hidingSpot = Layout.hidingSpot(on: new[0].frame, others: new.dropFirst().map(\.frame))
+    }
+
+    private func isUsable(_ frame: CGRect, in area: CGRect) -> Bool {
         let shown = frame.intersection(area)
         return !shown.isNull && shown.width >= min(frame.width, 100) && shown.height >= min(frame.height, 60)
             && frame.minY >= area.minY - 1
     }
 
-    private func fills(_ size: CGSize) -> Bool {
+    private func fills(_ size: CGSize, _ area: CGRect) -> Bool {
         size.width > area.width * 0.9 && size.height > area.height * 0.9
     }
 
-    private func centered(_ size: CGSize) -> CGRect {
+    private func centered(_ size: CGSize, in area: CGRect) -> CGRect {
         // A window that filled the screen gets smaller, so you can see that it floats.
-        let scale = fills(size) ? 0.7 : 1
+        let scale = fills(size, area) ? 0.7 : 1
         let width = min(size.width, area.width) * scale, height = min(size.height, area.height) * scale
-        return CGRect(x: area.midX - width / 2, y: area.midY - height / 2, width: width, height: height).integral
+        return CGRect(x: (area.midX - width / 2).rounded(), y: (area.midY - height / 2).rounded(), width: width.rounded(), height: height.rounded())
     }
 
     // MARK: Remembering across restarts
@@ -771,6 +860,6 @@ final class WindowManager {
             "\(number):\(w.stack)" + (w.split.map { " split \($0.left)|\($0.right)" } ?? "")
                 + (w.floating.isEmpty ? "" : " float \(w.floating)")
         }
-        return "on \(model.current) focus \(model.currentWorkspace.focus.map(String.init) ?? "-") {\(spaces.joined(separator: "; "))}"
+        return "on \(model.current) showing \(model.shown) focus \(model.currentWorkspace.focus.map(String.init) ?? "-") {\(spaces.joined(separator: "; "))}"
     }
 }
