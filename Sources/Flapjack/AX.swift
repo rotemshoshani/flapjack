@@ -61,6 +61,14 @@ extension AXUIElement {
         set(kAXSizeAttribute, AXValueCreate(.cgSize, &size)!)
     }
 
+    /// True once the window behind this is gone for good, not when its app is just slow to answer.
+    var isInvalid: Bool {
+        var value: AnyObject?
+        return AXUIElementCopyAttributeValue(self, kAXRoleAttribute as CFString, &value) == .invalidUIElement
+    }
+
+    var isFullScreen: Bool { self.get("AXFullScreen") ?? false }
+
     func isSettable(_ name: String) -> Bool {
         var settable: DarwinBoolean = false
         return AXUIElementIsAttributeSettable(self, name as CFString, &settable) == .success && settable.boolValue
@@ -81,10 +89,32 @@ func isOpen(spaces: [UInt64], showing: Set<UInt64>, isOnScreen: Bool) -> Bool {
     isOnScreen || (!spaces.isEmpty && showing.isDisjoint(with: spaces))
 }
 
+/// Whether a window that does not seem open is really closed. For about half a second while it goes in
+/// or out of full screen, a window is on no Space at all, and while macOS changes Space any window can
+/// look closed for a moment. So look again before believing it, and longer with full screen involved.
+func isClosed(isOpen: () -> Bool, isInvalid: () -> Bool, isFullScreen: () -> Bool, wait: () -> Void) -> Bool {
+    for look in 0..<20 {
+        if isOpen() { return false }
+        if isInvalid() || look > 0 && !isFullScreen() { return true }
+        wait()
+    }
+    return true
+}
+
 /// Each display shows a Space of its own.
 private func showingSpaces(_ connection: Int32) -> Set<UInt64> {
     let displays = CGSCopyManagedDisplaySpaces(connection)?.takeRetainedValue() as? [[String: Any]] ?? []
     return Set(displays.compactMap { ($0["Current Space"] as? [String: Any])?["id64"] as? UInt64 })
+}
+
+/// Whether a display is showing a window in native full screen, where the menu bar hides.
+func isShowingFullScreen(_ display: CGDirectDisplayID) -> Bool {
+    guard let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue() else { return false }
+    let name = CFUUIDCreateString(nil, uuid) as String
+    let displays = CGSCopyManagedDisplaySpaces(CGSMainConnectionID())?.takeRetainedValue() as? [[String: Any]] ?? []
+    // With "Displays have separate Spaces" off, there is one entry for all of them, called Main.
+    let entry = displays.first { $0["Display Identifier"] as? String == name } ?? displays.first
+    return (entry?["Current Space"] as? [String: Any])?["type"] as? Int == 4
 }
 
 private func isOnScreen(_ id: WindowID) -> Bool {

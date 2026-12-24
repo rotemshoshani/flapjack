@@ -136,6 +136,14 @@ final class ManagedApp {
         return normalWindows(of: pid).contains { $0 != id }
     }
 
+    /// Whether a window is closed for good. Takes a moment, as long as it is not open. Runs on `queue`.
+    func isClosed(_ id: WindowID, _ window: AXUIElement, wasFullScreen: Bool) -> Bool {
+        Flapjack.isClosed(
+            isOpen: { isOpen(id) }, isInvalid: { window.isInvalid },
+            isFullScreen: { wasFullScreen || window.isFullScreen }, wait: { usleep(100_000) }
+        )
+    }
+
     private func snapshot(_ window: AXUIElement) -> WindowSnapshot? {
         guard let id = window.windowID, let frame = window.frame else { return nil }
         if !watched.contains(id), let observer {
@@ -146,7 +154,7 @@ final class ManagedApp {
         return WindowSnapshot(
             id: id, element: window, kind: isHelper(id, frame) ? .ignore : visibleKind(of: window), frame: frame,
             isMinimized: window.get(kAXMinimizedAttribute) ?? false,
-            isFullScreen: window.get("AXFullScreen") ?? false
+            isFullScreen: window.isFullScreen
         )
     }
 
@@ -160,7 +168,7 @@ final class ManagedApp {
         // SwiftUI names its settings window, whatever the language.
         let identifier: String? = window.get(kAXIdentifierAttribute)
         if identifier == "com_apple_SwiftUI_Settings_window" { return true }
-        if window.get("AXFullScreen") == true || showsDocument(window) { return false }
+        if window.isFullScreen || showsDocument(window) { return false }
         // Apps turn off the yellow button for settings and panels, hardly ever for a main window.
         let canMinimize = window.element(kAXMinimizeButtonAttribute).map { $0.get(kAXEnabledAttribute) ?? true }
         if canMinimize == false { return true }

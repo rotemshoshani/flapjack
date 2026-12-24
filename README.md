@@ -38,6 +38,8 @@ Tests: `./test.sh`
 
 The stack is a loop. Each press of the workspace's number goes to the next window, always in the same order, and after the last one comes the first. Holding the number keeps going. The icons in the menu bar show the order and stay in place: the highlight moves one to the right each time, then back to the first. While split, the two visible apps come first.
 
+A window in macOS full screen, such as a video, stays in its workspace. Its number takes you to it, and any other number takes you away while it stays full screen. It cannot be split or floated until it leaves full screen.
+
 When the menu bar is full, macOS hides items, starting from the left. Flapjack starts out near the system's icons on the right so that it stays, and gets narrower if there is still no room. Cmd-drag it to move it.
 
 Clicking a window or using Cmd-Tab goes to that window without changing the order. A new window goes just left of the one you were on, so the next press takes you back there. While split, the half you are in moves through the waiting windows and the other half stays put.
@@ -109,6 +111,7 @@ A `[[key]]` opens a new window of the app in the workspace you are in, starting 
 
 - Clicking a stacked window covers floating windows. macOS does not let an app prevent this with System Integrity Protection on. They come back on top at the next window, split or workspace change.
 - If Flapjack restarts while an app is hidden (Cmd-H) or minimized, that window reappears in the current workspace, not its old one.
+- Going in or out of full screen takes macOS about half a second. A number pressed during that time may be undone when it finishes.
 - A resizable settings window titled after its tab, such as "General", with a working yellow button looks like any other window and joins the stack. So does one with a title in another language, unless SwiftUI labels it. Cmd + Shift + \ floats it.
 - A main window titled just "Settings" when it opens will float. `float = false` in a rule keeps that app stacked.
 - Two displays have only been tried with a simulated second one. Three or more should follow the same rules, but the trade key only uses the main one and one other.

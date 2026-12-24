@@ -122,6 +122,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
                 checkRoomSoon()
             }
         }
+        // Nothing is measured while the menu bar hides for full screen, so do it on the way back.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.checkRoomSoon() }
         // Another app has other menus, so there may be more room now.
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
@@ -146,6 +150,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
         guard let window = item.button?.window, let screen = window.screen else { return }
         // The item is the same in every menu bar, so the one with the notch decides.
         if screen.auxiliaryTopRightArea == nil, NSScreen.screens.contains(where: { $0.auxiliaryTopRightArea != nil }) { return }
+        // In full screen the whole menu bar hides, which says nothing about the room in it.
+        if let id = screen.displayID, isShowingFullScreen(id) { return }
         guard window.occlusionState.contains(.visible) else {
             guard limit > 0 else { return }
             staysSmall = grewAt.timeIntervalSinceNow > -1.5

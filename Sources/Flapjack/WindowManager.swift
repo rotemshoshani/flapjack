@@ -15,6 +15,11 @@ final class WindowManager {
         /// The display it was last placed on.
         var display: Int?
         var isDragged = false
+        /// In native full screen it has a macOS Space to itself. It stays in its workspace, so that the
+        /// number keys lead to it, but macOS decides its place until it comes back.
+        var isFullScreen: Bool
+        /// Being looked at to see whether it is closed.
+        var isInDoubt = false
         var placement: Placement?
         /// Whether that placement was as a floating window.
         var placedFloating = false
@@ -34,6 +39,7 @@ final class WindowManager {
             element = found.element
             self.app = app
             floatFrame = found.frame
+            isFullScreen = found.isFullScreen
         }
     }
 
@@ -46,7 +52,7 @@ final class WindowManager {
     }
 
     private enum Placement: Equatable { case hidden(HidingSpot), shown(CGRect) }
-    private struct Parked { var workspace: Int; var floating: Bool; var floatFrame: CGRect }
+    private struct Parked { var workspace: Int; var floating: Bool; var floatFrame: CGRect? }
     enum FocusMode { case ifChanged, always, never }
 
     private(set) var model = WindowModel()
@@ -55,7 +61,7 @@ final class WindowManager {
 
     private var apps: [pid_t: ManagedApp] = [:]
     private var windows: [WindowID: Window] = [:]
-    /// Minimized, hidden (Cmd-H) and native full-screen windows, with where to put them back.
+    /// Minimized and hidden (Cmd-H) windows, with where to put them back.
     private var parked: [WindowID: Parked] = [:]
 
     /// The focus change we asked for and are waiting to see happen. Until then, reports of other
@@ -72,12 +78,14 @@ final class WindowManager {
     private var expected: (bundleID: String, workspace: Int, until: Date)?
     /// True from a step until Cmd is let go. Floats wait for that, so they do not flicker on the way.
     private var isStepping = false
-    private var inNativeFullScreen = false
+    /// A full-screen window that belongs to no workspace, such as a presentation, is in front.
+    private var inOtherFullScreen = false
     private var isStarting = true
     private var ignoreDragsUntil = Date.distantPast
     private var movedWindows: Set<WindowID> = []
     /// The main one first, then from left to right.
     private var displays: [Display] = []
+    private let footholds = Footholds()
     private var hidingSpot = HidingSpot(screen: .zero, side: .right)
 
     // MARK: Start and stop
@@ -105,6 +113,12 @@ final class WindowManager {
         on(NSWorkspace.didUnhideApplicationNotification) { [weak self] app in
             self?.apps[app.processIdentifier].map { self?.scan($0) }
         }
+        center.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            footholds.update(displays.map(\.id))
+            for window in windows.values where window.isFullScreen { checkFullScreen(window) }
+            checkFocus()
+        }
         center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             after(1) { self?.screenChanged() }
         }
@@ -116,8 +130,14 @@ final class WindowManager {
         after(1) { [weak self] in
             guard let self else { return }
             isStarting = false
-            // Anything remembered from last time that never showed up is gone.
-            for id in model.allWindows where windows[id] == nil { model.remove(id) }
+            // Anything remembered from last time that never showed up is gone, unless it is on another
+            // macOS Space, as in full screen. Apps only tell about those once you go there.
+            for id in model.allWindows where windows[id] == nil {
+                if let number = model.workspace(of: id), isOpen(id) {
+                    parked[id] = Parked(workspace: number, floating: model.isFloating(id))
+                }
+                model.remove(id)
+            }
             commit()
             checkFocus()
         }
@@ -127,7 +147,7 @@ final class WindowManager {
     func restoreAllWindows() {
         let group = DispatchGroup()
         for window in windows.values {
-            guard case .hidden = window.placement else { continue }
+            guard case .hidden = window.placement, !window.isFullScreen else { continue }
             let frame = model.isFloating(window.id) ? window.floatFrame : area(of: window)
             window.latest.withLock { $0 += 1 }
             window.app.queue.async(group: group) { _ = window.app.place(window.element, at: frame) }
@@ -140,7 +160,7 @@ final class WindowManager {
     /// Returns true when this went to the next window rather than changing workspace.
     @discardableResult
     func press(_ number: Int) -> Bool {
-        let steps = number == model.current && !inNativeFullScreen
+        let steps = number == model.current && !inOtherFullScreen
         if steps || number != model.current { model.press(number) }
         if steps { isStepping = true }
         lastJump = nil
@@ -160,6 +180,7 @@ final class WindowManager {
     }
 
     func toggleFloat() {
+        guard !isFocusFullScreen else { return NSSound.beep() }
         let area = area(of: model.current) // not inside, where the model is being changed
         act { model, id in
             let floating = !model.isFloating(id)
@@ -175,7 +196,7 @@ final class WindowManager {
     }
 
     private func act(_ change: (inout WindowModel, WindowID) -> Void) {
-        guard !inNativeFullScreen, let id = model.currentWorkspace.focus else { return NSSound.beep() }
+        guard !inOtherFullScreen, let id = model.currentWorkspace.focus else { return NSSound.beep() }
         change(&model, id)
         Log.write("action on \(id) -> \(describe())")
         commit(focus: .always)
@@ -228,14 +249,19 @@ final class WindowManager {
     }
 
     func toggleSplit() {
-        guard !inNativeFullScreen, model.toggleSplit() else { return NSSound.beep() }
+        guard !inOtherFullScreen, !isFocusFullScreen, model.toggleSplit() else { return NSSound.beep() }
+        if let split = model.currentWorkspace.split, [split.left, split.right].contains(where: { windows[$0]?.isFullScreen == true }) {
+            // It would leave an empty half.
+            model.toggleSplit()
+            return NSSound.beep()
+        }
         Log.write("split -> \(describe())")
         commit(focus: .always)
     }
 
     /// Swaps what this display and the other one show.
     func trade() {
-        guard !inNativeFullScreen, model.trade() else { return NSSound.beep() }
+        guard !inOtherFullScreen, !isFocusFullScreen, model.trade() else { return NSSound.beep() }
         Log.write("trade -> \(describe())")
         commit(focus: .always)
     }
@@ -332,7 +358,6 @@ final class WindowManager {
             if let window = windows.values.first(where: { CFEqual($0.element, element) }) {
                 windowMoved(window.id)
             } else {
-                // Leaving native full screen shows up as a resize of a parked window.
                 scan(app)
             }
         default:
@@ -357,20 +382,20 @@ final class WindowManager {
         let seen = Set(found.map(\.id))
         for window in windows.values where window.app === app && !seen.contains(window.id) {
             // Windows on another macOS Space are not listed either, so check before dropping one.
-            if !isOpen(window.id) { forget(window.id) }
+            if !isOpen(window.id) { forgetIfClosed(window) }
         }
         let isFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.pid
         for item in found where item.kind != .ignore {
-            if item.isMinimized || item.isFullScreen || app.app.isHidden {
-                if item.isFullScreen, lastFocus == item.id { inNativeFullScreen = true }
+            if item.isMinimized || app.app.isHidden {
                 park(item.id)
             } else if windows[item.id] == nil {
                 adopt(item, app, isFront: isFront)
-            } else if item.kind == .float, let window = windows[item.id], window.undecidedUntil > Date() {
+            } else if item.kind == .float, !item.isFullScreen, let window = windows[item.id], window.undecidedUntil > Date() {
                 window.undecidedUntil = .distantPast
                 window.checkedFit = true
                 model.setFloating(item.id, true)
             }
+            if let window = windows[item.id], window.isFullScreen != item.isFullScreen { checkFullScreen(window) }
         }
         if model != before {
             Log.write("\(app.name) changed -> \(describe())")
@@ -378,6 +403,45 @@ final class WindowManager {
             if isFront { checkFocus() }
         }
     }
+
+    private func forgetIfClosed(_ window: Window) {
+        guard !window.isInDoubt else { return }
+        window.isInDoubt = true
+        let app = window.app, wasFullScreen = window.isFullScreen
+        app.queue.async {
+            let isClosed = app.isClosed(window.id, window.element, wasFullScreen: wasFullScreen)
+            DispatchQueue.main.async { [weak self] in
+                window.isInDoubt = false
+                guard let self, isClosed, windows[window.id] === window else { return }
+                forget(window.id)
+                Log.write("\(window.id) \(app.name) is closed -> \(describe())")
+                commit()
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.pid { checkFocus() }
+            }
+        }
+    }
+
+    /// Notices a window going in or out of native full screen.
+    private func checkFullScreen(_ window: Window) {
+        window.app.queue.async {
+            let isFullScreen = window.element.isFullScreen, isSomewhere = isOpen(window.id)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, windows[window.id] === window, window.isFullScreen != isFullScreen else { return }
+                if !isFullScreen, !isSomewhere {
+                    // Still on its way out, or closed. This waits to find out which, and then looks again.
+                    forgetIfClosed(window)
+                    return checkFullScreen(window)
+                }
+                window.isFullScreen = isFullScreen
+                Log.write("\(window.id) \(window.app.name) \(isFullScreen ? "went" : "left") full screen")
+                guard !isFullScreen else { return }
+                window.placement = nil
+                commit()
+            }
+        }
+    }
+
+    private var isFocusFullScreen: Bool { model.currentWorkspace.focus.flatMap { windows[$0] }?.isFullScreen ?? false }
 
     private func adopt(_ item: WindowSnapshot, _ app: ManagedApp, isFront: Bool) {
         let window = Window(item, app: app)
@@ -407,14 +471,14 @@ final class WindowManager {
         }
         let number = home?.workspace ?? wanted ?? rule.workspace ?? model.current
         let onTop = isFront || wanted != nil
-        let floating = home?.floating ?? rule.float.map { $0 } ?? (item.kind == .float)
+        let floating = home?.floating ?? rule.float.map { $0 } ?? (item.kind == .float && !item.isFullScreen)
         if rule.float != nil || home != nil { window.checkedFit = true }
         if rule.float == nil, home == nil, !floating { window.undecidedUntil = Date().addingTimeInterval(2) }
         if wanted != nil, floating { window.floatFrame = centered(window.floatFrame.size, in: area(of: number)) }
         if let home {
             // Coming back from hidden or minimized. Several may return at once, to several
             // workspaces; the one that gets the focus then comes to the top and takes you along.
-            window.floatFrame = home.floatFrame
+            if let frame = home.floatFrame { window.floatFrame = frame }
             model.add(item.id, to: number, floating: floating, at: .bottom)
             return
         }
@@ -454,7 +518,7 @@ final class WindowManager {
         if let pending = pendingFocus {
             if pending.id == id {
                 pendingFocus = nil
-                inNativeFullScreen = false
+                inOtherFullScreen = false
                 liftFloatsSoon()
                 return
             }
@@ -473,25 +537,29 @@ final class WindowManager {
         guard windows[id] != nil, let number = model.workspace(of: id) else {
             app.scan { [weak self] found in
                 guard let self, let found, apps[app.pid] === app else { return }
-                inNativeFullScreen = found.contains { $0.id == id && $0.isFullScreen }
                 update(app, found)
+                inOtherFullScreen = windows[id] == nil && found.contains { $0.id == id && $0.isFullScreen }
             }
             return
         }
-        inNativeFullScreen = false
+        inOtherFullScreen = false
         if id == model.currentWorkspace.focus { lastFocus = id; return }
         if number == model.current { return follow(id) }
 
         // Focus landed in another workspace. If the user went there, follow. But when a window closes,
         // quits or hides, macOS picks some other window by itself; that must not pull the user away.
         guard let previous = model.currentWorkspace.focus, let window = windows[previous] else { return follow(id) }
+        let wasFullScreen = window.isFullScreen
         window.app.queue.async {
             let minimized: Bool = window.element.get(kAXMinimizedAttribute) ?? false
+            // A hidden or minimized window does not count as open either, so do not wait for those.
+            let isAway = minimized || window.app.app.isHidden || window.app.app.isTerminated
+            let isClosed = !isAway && window.app.isClosed(previous, window.element, wasFullScreen: wasFullScreen)
             DispatchQueue.main.async { [weak self] in
                 guard let self, pendingFocus == nil, windows[previous] === window else { return }
                 if window.app.app.isHidden || minimized {
                     park(previous)
-                } else if window.app.app.isTerminated || !isOpen(previous) {
+                } else if window.app.app.isTerminated || isClosed {
                     forget(previous)
                 } else {
                     return follow(id)
@@ -523,7 +591,12 @@ final class WindowManager {
             }
         } else {
             // Empty workspace: take the keyboard ourselves, so typing does not go to a window you cannot see.
-            takeKeyboard()
+            let index = model.displays.display(of: model.current) - 1
+            if displays.indices.contains(index), isShowingFullScreen(displays[index].id) {
+                footholds.goToDesktop(of: displays[index].id)
+            } else {
+                takeKeyboard()
+            }
         }
         after(0.1) { [weak self] in self?.checkFocus() }
         after(0.55) { [weak self] in self?.checkFocus() }
@@ -594,7 +667,7 @@ final class WindowManager {
         }
 
         let target = model.currentWorkspace.focus
-        if focus == .always || (focus == .ifChanged && target != lastFocus && !inNativeFullScreen) {
+        if focus == .always || (focus == .ifChanged && target != lastFocus && !inOtherFullScreen) {
             requestFocus(target)
         }
         onChange()
@@ -642,6 +715,7 @@ final class WindowManager {
     }
 
     private func place(_ window: Window, _ placement: Placement) {
+        guard !window.isFullScreen else { return }
         let floating = model.isFloating(window.id)
         guard window.placement != placement || window.placedFloating != floating else { return }
         let wasShownFloating = window.placedFloating && { if case .shown = window.placement { true } else { false } }()
@@ -653,6 +727,7 @@ final class WindowManager {
 
         window.app.queue.async {
             guard isLatest() else { return }
+            if window.element.isFullScreen { return DispatchQueue.main.async { [weak self] in self?.checkFullScreen(window) } }
             switch placement {
             case .hidden(let spot):
                 let frame = window.element.frame
@@ -700,13 +775,14 @@ final class WindowManager {
         after(0.3) { [weak self] in
             guard let self else { return }
             movedWindows.remove(id)
-            guard let window = windows[id], let placement = window.placement else { return }
+            guard let window = windows[id] else { return }
             if NSEvent.pressedMouseButtons != 0 { return windowMoved(id) }
+            checkFullScreen(window)
+            guard !window.isFullScreen, let placement = window.placement else { return }
             if case .hidden = placement { return hiddenWindowMoved(window, placement) }
             window.app.queue.async {
                 let frame = window.element.frame
-                let fullScreen: Bool = window.element.get("AXFullScreen") ?? false
-                DispatchQueue.main.async { self.windowLanded(window, frame, fullScreen: fullScreen) }
+                DispatchQueue.main.async { self.windowLanded(window, frame) }
             }
         }
     }
@@ -735,11 +811,10 @@ final class WindowManager {
         return window.snapBacks.count <= 3
     }
 
-    private func windowLanded(_ window: Window, _ frame: CGRect?, fullScreen: Bool) {
+    private func windowLanded(_ window: Window, _ frame: CGRect?) {
         let wasDragged = window.isDragged
         window.isDragged = false
-        guard windows[window.id] === window, let frame, case .shown = window.placement else { return }
-        if fullScreen { return scan(window.app) }
+        guard windows[window.id] === window, !window.isFullScreen, let frame, case .shown = window.placement else { return }
         if wasDragged, drop(window, at: frame) { return }
         if model.isFloating(window.id) {
             window.floatFrame = frame
@@ -801,11 +876,11 @@ final class WindowManager {
         }
         let others = screens.dropFirst().sorted { ($0.frame.minX, $0.frame.minY) < ($1.frame.minX, $1.frame.minY) }
         let new = ([main] + others).map { screen in
-            let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
-            return Display(id: id ?? 0, frame: flipped(screen.frame), area: flipped(screen.visibleFrame))
+            Display(id: screen.displayID ?? 0, frame: flipped(screen.frame), area: flipped(screen.visibleFrame))
         }
         if new.map(\.id) != displays.map(\.id) { model.displays.connect(count: new.count) }
         displays = new
+        footholds.update(new.map(\.id))
         hidingSpot = Layout.hidingSpot(on: new[0].frame, others: new.dropFirst().map(\.frame))
     }
 
