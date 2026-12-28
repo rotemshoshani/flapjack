@@ -1,3 +1,4 @@
+import CoreGraphics
 import Testing
 @testable import StackCore
 
@@ -18,6 +19,20 @@ import Testing
         #expect(config.rule(name: "Finder", bundleID: "com.apple.Finder").float == true)
         #expect(config.rule(name: "c# editor", bundleID: nil).workspace == 3)
         #expect(config.rule(name: "Slack", bundleID: nil).workspace == nil)
+    }
+
+    @Test func readsSizes() throws {
+        let config = try Config(toml: "[[rule]]\napp = \"Finder\"\nwidth = 70\nheight = 75\n[[rule]]\napp = \"Finder\"\nwidth = 60")
+        #expect(config.rule(name: "Finder", bundleID: nil).width == 60)
+        #expect(config.rule(name: "Finder", bundleID: nil).height == 75)
+        #expect(config.rule(name: "Slack", bundleID: nil).width == nil)
+    }
+
+    @Test func centersInPercentOfTheScreen() {
+        let area = CGRect(x: 100, y: 40, width: 1000, height: 800), size = CGSize(width: 300, height: 200)
+        #expect(Layout.centered(size, width: 70, height: 75, in: area) == CGRect(x: 250, y: 140, width: 700, height: 600))
+        #expect(Layout.centered(size, width: 50, height: nil, in: area) == CGRect(x: 350, y: 340, width: 500, height: 200))
+        #expect(Layout.centered(size, width: 100, height: 100, in: area) == area)
     }
 
     @Test func readsTheStartCommand() throws {
@@ -63,6 +78,8 @@ import Testing
         ("[[workspace]]\nnumber = 10\ndisplay = 2\n[[workspace]]\nnumber = 10\ndisplay = 3", 4, "listed twice"),
         ("[[rule]]\nfloat = true", 1, "needs an app"),
         ("[[rule]]\napp = \"Slack\"\nworkspace = 11", 3, "1 to 10"),
+        ("[[rule]]\napp = \"Slack\"\nwidth = 5", 3, "10 to 100"),
+        ("[[rule]]\napp = \"Slack\"\nheight = \"big\"", 3, "10 to 100"),
         ("[[rule]]\napp = Slack", 2, "cannot read"),
         ("[[rule]]\napp = \"Slack\"\nfloat = 1", 3, "true or false"),
         ("flaot = true", 1, "unknown setting"),

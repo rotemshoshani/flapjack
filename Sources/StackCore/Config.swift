@@ -6,6 +6,9 @@ public struct Config: Equatable, Sendable {
         /// true = always float, false = always stack, nil = decide from the window.
         public var float: Bool?
         public var workspace: Int?
+        /// The size a floating window opens at, in percent of the screen. nil = the app decides.
+        public var width: Int?
+        public var height: Int?
     }
 
     /// A shortcut that opens a new window of an app in the current workspace.
@@ -42,6 +45,8 @@ public struct Config: Equatable, Sendable {
             guard app == name?.lowercased() || app == bundleID?.lowercased() else { continue }
             merged.float = rule.float ?? merged.float
             merged.workspace = rule.workspace ?? merged.workspace
+            merged.width = rule.width ?? merged.width
+            merged.height = rule.height ?? merged.height
         }
         return merged
     }
@@ -109,6 +114,10 @@ public struct Config: Equatable, Sendable {
                     throw Problem(line: number, message: "workspace must be 1 to 10")
                 }
                 rules[rules.count - 1].workspace = workspace
+            case (.rule, "width", .int(let percent)) where Self.percents.contains(percent): rules[rules.count - 1].width = percent
+            case (.rule, "height", .int(let percent)) where Self.percents.contains(percent): rules[rules.count - 1].height = percent
+            case (.rule, "width", _), (.rule, "height", _):
+                throw Problem(line: number, message: "\(key) must be a number, 10 to 100: percent of the screen")
             case (.workspace, "number", .int(let value)) where WindowModel.workspaceNumbers.contains(value): workspace = value
             case (.workspace, "display", .int(let value)) where value >= 1: display = value
             case (.workspace, "number", _): throw Problem(line: number, message: "number must be 1 to 10")
@@ -135,6 +144,8 @@ public struct Config: Equatable, Sendable {
         }
         try finishSection()
     }
+
+    private static let percents = 10...100
 
     private enum Value { case string(String), int(Int), bool(Bool) }
 

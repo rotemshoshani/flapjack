@@ -12,6 +12,8 @@ final class ConfigFile {
     #   float = true       always open floating
     #   float = false      always open in the stack
     #   workspace = 3      always open in that workspace
+    #   width = 70         size when it opens floating, in percent of the screen
+    #   height = 75        (the window is centered)
 
     # While split, let Cmd+Shift+Left/Right move the divider.
     divider_keys = false

@@ -83,6 +83,8 @@ at_start = "/opt/homebrew/bin/borders width=4.0"   # a command to run each time 
 [[rule]]
 app = "com.apple.finder"   # name or bundle identifier
 float = true               # false = always stack
+width = 70                 # size when it opens floating, in percent of the screen, centered
+height = 75                # leave both out to let the app decide
 
 [[rule]]
 app = "Slack"

@@ -475,6 +475,12 @@ final class WindowManager {
         if rule.float != nil || home != nil { window.checkedFit = true }
         if rule.float == nil, home == nil, !floating { window.undecidedUntil = Date().addingTimeInterval(2) }
         if wanted != nil, floating { window.floatFrame = centered(window.floatFrame.size, in: area(of: number)) }
+        // Only main windows get the size from the config, not dialogs. A new tab counts as a new window
+        // but opens exactly where the last one was, so it stays there.
+        let isTab = windows.values.contains { $0 !== window && $0.app === app && $0.floatFrame.isClose(to: item.frame) }
+        if home == nil, floating, item.kind == .stack, !isStarting, !isTab, rule.width != nil || rule.height != nil {
+            window.floatFrame = Layout.centered(item.frame.size, width: rule.width, height: rule.height, in: area(of: number))
+        }
         if let home {
             // Coming back from hidden or minimized. Several may return at once, to several
             // workspaces; the one that gets the focus then comes to the top and takes you along.

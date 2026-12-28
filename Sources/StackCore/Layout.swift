@@ -35,6 +35,15 @@ public enum Layout {
         return HidingSpot(screen: screen, side: showing(.left) < showing(.right) ? .left : .right)
     }
 
+    /// A window in the middle of the screen, sized in percent of it. Without a percent it keeps its own size.
+    public static func centered(_ size: CGSize, width: Int?, height: Int?, in area: CGRect) -> CGRect {
+        let width = (width.map { area.width * Double($0) / 100 } ?? min(size.width, area.width)).rounded()
+        let height = (height.map { area.height * Double($0) / 100 } ?? min(size.height, area.height)).rounded()
+        return CGRect(
+            x: (area.midX - width / 2).rounded(), y: (area.midY - height / 2).rounded(), width: width, height: height
+        )
+    }
+
     /// The two halves. If a window refuses to get as narrow as its half, the divider gives way,
     /// so the windows do not overlap unless the two minimums cannot both fit.
     public static func halves(
