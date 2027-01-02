@@ -247,6 +247,128 @@ private func cycle(_ stack: [WindowID]) -> [WindowID] {
     }
 }
 
+/// Chrome and code are ordinary windows; slack and notes are the pair, slack on the left.
+@Suite struct PairTests {
+    private let both = Split(left: slack, right: notes)
+
+    private func paired(_ stack: [WindowID] = [chrome, code, slack, notes]) -> WindowModel {
+        var m = model(stack)
+        m.pair(both, in: 1)
+        return m
+    }
+
+    @Test func isOneStopInTheLoop() {
+        var m = paired()
+        #expect(m[1].visible == [chrome])
+        for _ in 0..<2 {
+            m.press(1); #expect(m[1].visible == [code])
+            m.press(1); #expect(m[1].visible == [slack, notes])
+            m.press(1); #expect(m[1].visible == [chrome])
+        }
+        #expect(m[1].row == [chrome, code, slack, notes])
+    }
+
+    @Test func comesBackToTheHalfYouUsed() {
+        var m = paired(); m.focus(slack); m.focusSide(.right)
+        #expect(m[1].focus == notes)
+        m.press(1); #expect(m[1].visible == [chrome])
+        m.press(1); m.press(1)
+        #expect(m[1].visible == [slack, notes] && m[1].focus == notes)
+    }
+
+    @Test func movesTogetherInTheRow() {
+        #expect(paired([notes, chrome, slack, code])[1].row == [chrome, slack, notes, code])
+        #expect(paired([slack, chrome, notes, code])[1].visible == [slack, notes])
+        #expect(paired([notes, chrome, slack, code])[1].focus == notes)
+    }
+
+    @Test func thePartnerComesToTheOneThatOpened() {
+        var m = WindowModel()
+        m.add(notes, to: 5, floating: false, at: .top)
+        m.add(chrome, to: 1, floating: false, at: .top)
+        m.add(slack, to: 1, floating: false, at: .top)
+        let joined = m.pair(both, in: 1)
+        #expect(joined && m[5].isEmpty)
+        #expect(m[1].visible == [slack, notes] && m[1].focus == slack)
+        #expect(m[1].waiting == [chrome])
+    }
+
+    @Test func joiningInTheBackgroundChangesNothingOnTop() {
+        var m = model([chrome, notes])
+        m.add(slack, to: 1, floating: false, at: .behind)
+        m.pair(both, in: 1)
+        #expect(m[1].visible == [chrome] && m[1].split == nil)
+    }
+
+    @Test func splitKeySeparatesIt() {
+        var m = paired(); m.focus(notes)
+        m.toggleSplit()
+        #expect(m[1].pair == nil && m[1].visible == [notes])
+        m.press(1); #expect(m[1].visible == [chrome])
+        m.pair(both, in: 1); m.focus(notes)
+        #expect(m[1].visible == [slack, notes])
+    }
+
+    @Test func anOrdinarySplitSeparatesIt() {
+        var m = paired()
+        m.toggleSplit()
+        #expect(m[1].pair == nil && m[1].visible == [chrome, code])
+    }
+
+    @Test func pairingEndsAnOrdinarySplit() {
+        var m = model([chrome, code, slack, notes]); m.toggleSplit()
+        m.pair(both, in: 1)
+        #expect(m[1].visible == [chrome])
+    }
+
+    @Test func clickingAnotherWindowDoesNotReplaceAHalf() {
+        var m = paired(); m.focus(slack); m.focus(code)
+        #expect(m[1].visible == [code] && m[1].pair == both)
+    }
+
+    @Test(arguments: [Side.left, .right])
+    func aNewWindowOpensBesideIt(side: Side) {
+        var m = paired(); m.focus(slack); m.focusSide(side)
+        m.add(9, to: 1, floating: false, at: .top)
+        #expect(m[1].visible == [9])
+        m.press(1)
+        #expect(m[1].visible == [slack, notes] && m[1].focus == both[side])
+        m.add(8, to: 1, floating: false, at: .behind)
+        #expect(m[1].visible == [slack, notes])
+        m.press(1)
+        #expect(m[1].visible == [8])
+    }
+
+    @Test(arguments: [Side.left, .right])
+    func losingOneGivesTheOtherTheScreen(side: Side) {
+        var m = paired(); m.focus(both[side])
+        m.remove(both[side])
+        #expect(m[1].pair == nil && m[1].visible == [both[side.other]])
+        m = paired(); m.focus(both[side])
+        m.setFloating(both[side], true)
+        #expect(m[1].pair == nil && m[1].visible == [both[side.other]] && m[1].focus == both[side])
+    }
+
+    @Test func movesAsOne() {
+        var m = paired(); m.add(9, to: 5, floating: false, at: .top)
+        m.focus(notes); m.move(notes, to: 5)
+        #expect(m[1].stack.count == 2 && m[1].pair == nil && m[1].split == nil)
+        #expect(m[5].pair == both && m[5].visible == [slack, notes] && m[5].focus == notes)
+        #expect(m[5].waiting == [9])
+    }
+
+    @Test func floatingWindowsDoNotPair() {
+        var m = model([chrome, slack, notes]); m.setFloating(notes, true)
+        let joined = m.pair(both, in: 1)
+        #expect(!joined && m[1].pair == nil)
+    }
+
+    @Test func survivesSavingAndLoading() throws {
+        var m = paired(); m.focus(notes)
+        #expect(try JSONDecoder().decode(WindowModel.self, from: JSONEncoder().encode(m)) == m)
+    }
+}
+
 @Suite struct FloatingTests {
     @Test func floatsAreNotPartOfTheLoop() {
         var m = model([chrome, code])
@@ -301,7 +423,7 @@ private func cycle(_ stack: [WindowID]) -> [WindowID] {
         m.displays.setHomes([3: 2])
         for step in 0..<20_000 {
             let some = alive.randomElement(using: &rng)
-            switch Int.random(in: 0..<13, using: &rng) {
+            switch Int.random(in: 0..<14, using: &rng) {
             case 0, 1:
                 if alive.count < 12 {
                     m.add(next, to: .random(in: 1...3, using: &rng), floating: .random(using: &rng), at: [.top, .behind, .bottom].randomElement(using: &rng)!)
@@ -320,6 +442,10 @@ private func cycle(_ stack: [WindowID]) -> [WindowID] {
                 try #require(traded == (m.displays.count > 1), "step \(step)")
                 try #require(m.current == before, "step \(step)")
             case 10: if step % 5 == 0 { m.displays.connect(count: .random(in: 1...3, using: &rng)) }
+            case 11:
+                if let some, let other = alive.randomElement(using: &rng) {
+                    m.pair(Split(left: some, right: other), in: .random(in: 1...3, using: &rng))
+                }
             default: m.press(.random(in: 1...3, using: &rng))
             }
             // Displays 1 and 2 always show one workspace each, never the same, one being the current.
@@ -333,6 +459,11 @@ private func cycle(_ stack: [WindowID]) -> [WindowID] {
                     try #require(split.left != split.right, "step \(step)")
                     try #require(w.stack.contains(split.left) && w.stack.contains(split.right), "step \(step)")
                     try #require(w.stack.first == split[w.activeSide], "step \(step)")
+                }
+                if let pair = w.pair, let front = w.stack.first {
+                    let left = try #require(w.row.firstIndex(of: pair.left), "step \(step)")
+                    try #require(w.row.dropFirst(left + 1).first == pair.right, "step \(step)")
+                    try #require(w.split == (pair.side(of: front) == nil ? nil : pair), "step \(step)")
                 }
                 let at = w.stack.first.flatMap(w.row.firstIndex) ?? 0
                 try #require(Array(w.row[at...] + w.row[..<at]) == w.stack, "step \(step)")

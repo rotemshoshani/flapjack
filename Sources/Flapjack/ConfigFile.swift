@@ -29,6 +29,13 @@ final class ConfigFile {
     # app = "Slack"
     # workspace = 3
 
+    # A [[pair]] names two apps, by bundle identifier, that count as one window while both are
+    # open: side by side, and one stop on the way through the workspace. Cmd+\\ on either of them
+    # separates or rejoins the two.
+    # [[pair]]
+    # left = "com.apple.mail"
+    # right = "com.apple.iCal"
+
     # Each [[key]] opens a new window of an app in the workspace you are in.
     [[key]]
     press = "cmd+f"

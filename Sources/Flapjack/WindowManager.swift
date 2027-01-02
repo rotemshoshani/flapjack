@@ -248,8 +248,13 @@ final class WindowManager {
         }
     }
 
+    /// On an app with a pair in the config this is the switch for the pair. Otherwise, an ordinary split.
     func toggleSplit() {
-        guard !inOtherFullScreen, !isFocusFullScreen, model.toggleSplit() else { return NSSound.beep() }
+        guard !inOtherFullScreen, !isFocusFullScreen else { return NSSound.beep() }
+        if model.currentWorkspace.split == nil, let id = model.currentWorkspace.focus, join(id) {
+            return commit(focus: .always)
+        }
+        guard model.toggleSplit() else { return NSSound.beep() }
         if let split = model.currentWorkspace.split, [split.left, split.right].contains(where: { windows[$0]?.isFullScreen == true }) {
             // It would leave an empty half.
             model.toggleSplit()
@@ -257,6 +262,34 @@ final class WindowManager {
         }
         Log.write("split -> \(describe())")
         commit(focus: .always)
+    }
+
+    /// Pairs a window with one of the app that the config pairs it with, which comes to this window's
+    /// workspace. Returns false if there is none, or if either is floating or in full screen.
+    private func join(_ id: WindowID) -> Bool {
+        guard let window = windows[id], let number = model.workspace(of: id),
+              let pair = config.pairs.first(where: { $0.side(of: window.app.app.bundleIdentifier) != nil }),
+              let side = pair.side(of: window.app.app.bundleIdentifier),
+              let partner = stackedWindows(of: side == .left ? pair.right : pair.left).first,
+              !window.isFullScreen, windows[partner]?.isFullScreen == false,
+              model.pair(side == .left ? Split(left: id, right: partner) : Split(left: partner, right: id), in: number)
+        else { return false }
+        Log.write("paired \(id) with \(partner) -> \(describe())")
+        return true
+    }
+
+    /// Joins a window that just arrived, unless its app already had one: only the first counts.
+    private func joinArrival(_ id: WindowID) {
+        guard let bundleID = windows[id]?.app.app.bundleIdentifier, stackedWindows(of: bundleID) == [id] else { return }
+        _ = join(id)
+    }
+
+    /// The oldest first.
+    private func stackedWindows(of bundleID: String) -> [WindowID] {
+        windows.values.filter {
+            $0.app.app.bundleIdentifier?.lowercased() == bundleID.lowercased()
+                && model.workspace(of: $0.id) != nil && !model.isFloating($0.id)
+        }.map(\.id).sorted()
     }
 
     /// Swaps what this display and the other one show.
@@ -304,6 +337,8 @@ final class WindowManager {
             if now.float != before.float, let float = now.float { model.setFloating(id, float) }
             if now.workspace != before.workspace, let number = now.workspace { model.move(id, to: number) }
         }
+        for pair in old.pairs where !new.pairs.contains(pair) { stackedWindows(of: pair.left).forEach { model.unpair($0) } }
+        for pair in new.pairs where !old.pairs.contains(pair) { _ = stackedWindows(of: pair.left).first.map(join) }
         commit()
     }
 
@@ -486,9 +521,11 @@ final class WindowManager {
             // workspaces; the one that gets the focus then comes to the top and takes you along.
             if let frame = home.floatFrame { window.floatFrame = frame }
             model.add(item.id, to: number, floating: floating, at: .bottom)
+            joinArrival(item.id)
             return
         }
         model.add(item.id, to: number, floating: floating, at: isStarting ? .bottom : onTop ? .top : .behind)
+        joinArrival(item.id)
         // Opening an app that lives elsewhere takes you there.
         if !isStarting, number != model.current, wanted == nil ? isFront : rule.workspace != nil { model.go(to: number) }
     }
@@ -683,15 +720,19 @@ final class WindowManager {
     private func layOut(_ number: Int) {
         let workspace = model[number], area = area(of: number), display = model.displays.display(of: number)
 
-        if let split = workspace.split, let left = windows[split.left], let right = windows[split.right] {
-            let halves = Layout.halves(of: area, ratio: workspace.ratio, minLeft: left.minWidth, minRight: right.minWidth)
-            place(left, .shown(halves.left))
-            place(right, .shown(halves.right))
+        // A pair keeps its halves while it is behind another window, so nothing resizes on the way past.
+        var halves: [WindowID: CGRect] = [:]
+        if let split = workspace.split ?? workspace.pair, let left = windows[split.left], let right = windows[split.right] {
+            let frames = Layout.halves(of: area, ratio: workspace.ratio, minLeft: left.minWidth, minRight: right.minWidth)
+            halves = [split.left: frames.left, split.right: frames.right]
+        }
+        if let split = workspace.split, !halves.isEmpty {
+            for id in [split.left, split.right] { windows[id].map { place($0, .shown(halves[id]!)) } }
             for id in workspace.waiting { hide(id) }
         } else {
             let covering = number == model.current ? [] : windowsCoveringTop(of: workspace)
             for id in workspace.stack {
-                if covering.contains(id) { hide(id) } else { windows[id].map { place($0, .shown(area)) } }
+                if covering.contains(id) { hide(id) } else { windows[id].map { place($0, .shown(halves[id] ?? area)) } }
             }
         }
         for id in workspace.floating {

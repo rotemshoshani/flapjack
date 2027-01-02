@@ -87,6 +87,13 @@ public struct WindowModel: Equatable, Codable, Sendable {
 
     public mutating func move(_ id: WindowID, to number: Int) {
         guard Self.workspaceNumbers.contains(number), let from = workspace(of: id), from != number else { return }
+        if let pair = self[from].pair, let side = pair.side(of: id) {
+            // The two go together, with the same one in use.
+            let partner = pair[side.other]
+            edit(from) { $0.remove(partner); $0.remove(id) }
+            edit(number) { $0.push(partner, .top); $0.push(id, .top); $0.setPair(pair) }
+            return
+        }
         let floating = isFloating(id)
         edit(from) { $0.remove(id) }
         edit(number) {
@@ -133,6 +140,27 @@ public struct WindowModel: Equatable, Codable, Sendable {
         var changed = false
         edit(current) { changed = $0.toggleSplit() }
         return changed
+    }
+
+    /// Makes two stacked windows count as one, fetching them to this workspace if needed.
+    @discardableResult
+    public mutating func pair(_ pair: Split, in number: Int) -> Bool {
+        let ids = [pair.left, pair.right]
+        guard pair.left != pair.right, Self.workspaceNumbers.contains(number),
+              ids.allSatisfy({ workspace(of: $0) != nil && !isFloating($0) }) else { return false }
+        for id in ids {
+            guard let from = workspace(of: id), from != number else { continue }
+            edit(from) { $0.remove(id) }
+            edit(number) { $0.push(id, .behind) }
+        }
+        edit(number) { $0.setPair(pair) }
+        return true
+    }
+
+    /// Makes the pair this window is in two ordinary windows again.
+    public mutating func unpair(_ id: WindowID) {
+        guard let number = workspace(of: id), self[number].pair?.side(of: id) != nil else { return }
+        edit(number) { $0.unpair() }
     }
 
     public mutating func focusSide(_ side: Side) {

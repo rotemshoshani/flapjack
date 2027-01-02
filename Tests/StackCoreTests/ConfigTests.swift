@@ -59,6 +59,13 @@ import Testing
         #expect(config.rules.count == 1)
     }
 
+    @Test func readsPairs() throws {
+        let config = try Config(toml: "[[pair]]\nleft = \"a.Chat\"\nright = \"b.tasks\"\n[[rule]]\napp = \"x\"")
+        #expect(config.pairs == [.init(left: "a.Chat", right: "b.tasks")])
+        #expect(config.pairs[0].side(of: "A.chat") == .left && config.pairs[0].side(of: "b.tasks") == .right)
+        #expect(config.pairs[0].side(of: "c") == nil && config.pairs[0].side(of: nil) == nil)
+    }
+
     @Test func readsWorkspaces() throws {
         #expect(try Config(toml: "[[workspace]]\nnumber = 10\ndisplay = 2").homes == [10: 2])
         #expect(try Config(toml: "").homes.isEmpty)
@@ -89,6 +96,10 @@ import Testing
         ("[[key]]\nnew_window = \"x\"", 1, "needs a press"),
         ("[[key]]\npress = \"f\"", 2, "must look like"),
         ("[[key]]\npress = \"cmd+7\"", 2, "must look like"),
+        ("[[pair]]\nleft = \"a\"", 1, "needs a left and a right"),
+        ("[[pair]]\nleft = \"a\"\nright = \"A\"", 1, "two different apps"),
+        ("[[pair]]\nleft = \"a\"\nright = 3", 3, "text in quotes"),
+        ("[[pair]]\nleft = \"a\"\nright = \"b\"\n[[pair]]\nleft = \"c\"\nright = \"B\"", 4, "already in a pair"),
         ("[[key]]\napp = \"x\"", 2, "unknown setting"),
     ])
     func explainsMistakes(toml: String, line: Int, words: String) {

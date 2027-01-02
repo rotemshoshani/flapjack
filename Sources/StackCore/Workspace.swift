@@ -42,6 +42,9 @@ public enum Spot: Sendable {
 public struct Workspace: Equatable, Codable, Sendable {
     public internal(set) var stack: [WindowID] = []
     public internal(set) var split: Split?
+    /// Two windows that count as one: next to each other in the loop, and side by side whenever
+    /// either is on top. While there is a pair, the split is only ever the pair itself.
+    public internal(set) var pair: Split?
     /// Where the loop is cut open to show it as a row, so that turning it does not move the row.
     var rowStart: WindowID?
     /// Ordered by last use, first = most recent.
@@ -56,6 +59,8 @@ public struct Workspace: Equatable, Codable, Sendable {
     var floatFocused = false
 
     public init() {}
+
+    public var isShowingPair: Bool { pair != nil && split == pair }
 
     public var isEmpty: Bool { stack.isEmpty && floating.isEmpty }
 
@@ -93,16 +98,22 @@ public struct Workspace: Equatable, Codable, Sendable {
 
     mutating func push(_ id: WindowID, _ spot: Spot) {
         remove(id)
+        defer { settlePair() }
         if rowStart == nil { rowStart = stack.first }
         switch stack.isEmpty ? .top : spot {
         case .top:
+            if isShowingPair, let pair {
+                // Beside the pair, not in place of one of its halves.
+                split = nil
+                turn(to: pair.left)
+            }
             if split == nil, !stack.isEmpty { lastSplit = nil }
             if rowStart == stack.first { rowStart = id }
             stack.insert(id, at: 0)
             split?[activeSide] = id
             if spot == .top { floatFocused = false }
         case .behind:
-            stack.insert(id, at: 1)
+            stack.insert(id, at: isShowingPair && activeSide == .left ? 2 : 1)
         case .bottom:
             // The end of the row, wherever the loop has turned to.
             let cut = rowStart.flatMap(stack.firstIndex) ?? 0
@@ -127,6 +138,12 @@ public struct Workspace: Equatable, Codable, Sendable {
             if hadFocus { floatFocused = false }
         }
         guard stack.contains(id) else { return }
+        defer { settlePair() }
+        if let pair, let side = pair.side(of: id) {
+            // The other half gets the whole screen.
+            if isShowingPair { turn(to: pair[side.other]) }
+            unpair()
+        }
         let next = waiting.first
         if rowStart == id { rowStart = row.dropFirst().first }
         stack.removeAll { $0 == id }
@@ -151,6 +168,8 @@ public struct Workspace: Equatable, Codable, Sendable {
             return
         }
         guard stack.contains(id) else { return }
+        defer { settlePair() }
+        if isShowingPair, pair?.side(of: id) == nil { split = nil }
         if let current = split {
             if let side = current.side(of: id) {
                 activeSide = side
@@ -167,7 +186,9 @@ public struct Workspace: Equatable, Codable, Sendable {
     /// Moves on to the next window in the loop, or back to the stack if a float has the focus
     /// and nothing is waiting.
     mutating func next() {
-        if let id = waiting.first ?? (floatFocused ? split?[activeSide] ?? stack.first : nil) { focus(id) }
+        guard let id = waiting.first ?? (floatFocused ? split?[activeSide] ?? stack.first : nil) else { return }
+        // Coming back to the pair, go to the half that was used last.
+        if let pair, pair.side(of: id) != nil { focus(pair[activeSide]) } else { focus(id) }
     }
 
     /// Turns the loop until a window is at the front. The order around the loop stays the same.
@@ -177,14 +198,54 @@ public struct Workspace: Equatable, Codable, Sendable {
         stack = Array(stack[index...] + stack[..<index])
     }
 
+    // MARK: Pair
+
+    /// Makes two windows of the stack count as one.
+    mutating func setPair(_ new: Split) {
+        split = nil
+        lastSplit = nil
+        pair = new
+        settlePair()
+    }
+
+    /// Makes the pair two ordinary windows again.
+    mutating func unpair() {
+        if isShowingPair { split = nil }
+        pair = nil
+    }
+
+    /// Keeps the pair together in the row, and side by side exactly while one of them is on top.
+    private mutating func settlePair() {
+        guard let pair, let front = stack.first else { return }
+        var row = row
+        if let left = row.firstIndex(of: pair.left), row.dropFirst(left + 1).first != pair.right {
+            row.removeAll { $0 == pair.right }
+            row.insert(pair.right, at: row.firstIndex(of: pair.left)! + 1)
+            rowStart = row.first
+            stack = row
+            turn(to: front)
+        }
+        if let side = pair.side(of: front) {
+            split = pair
+            activeSide = side
+        } else {
+            split = nil
+        }
+    }
+
     /// Returns false when there are not two windows to put side by side.
     mutating func toggleSplit() -> Bool {
+        if isShowingPair {
+            unpair()
+            return true
+        }
         if let current = split {
             lastSplit = current
             split = nil
             return true
         }
         guard stack.count >= 2 else { return false }
+        unpair()
         if let lastSplit, lastSplit.side(of: stack[0]) != nil {
             split = lastSplit
         } else {

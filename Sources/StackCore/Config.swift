@@ -20,6 +20,17 @@ public struct Config: Equatable, Sendable {
         public var newWindow: String
     }
 
+    /// Two apps whose windows count as one, side by side. Bundle identifiers.
+    public struct Pair: Equatable, Sendable {
+        public var left: String
+        public var right: String
+
+        public func side(of bundleID: String?) -> Side? {
+            guard let id = bundleID?.lowercased() else { return nil }
+            return id == left.lowercased() ? .left : id == right.lowercased() ? .right : nil
+        }
+    }
+
     public struct Problem: Error, Equatable, CustomStringConvertible {
         public var line: Int
         public var message: String
@@ -30,6 +41,7 @@ public struct Config: Equatable, Sendable {
     /// Workspaces that live on another display than the main one.
     public var homes: [Int: Int] = [:]
     public var keys: [Key] = []
+    public var pairs: [Pair] = []
     /// Cmd + Shift + left/right moves the divider while split.
     public var dividerKeys = false
     /// A shell command to run each time Flapjack starts.
@@ -52,7 +64,7 @@ public struct Config: Equatable, Sendable {
     }
 
     public init(toml: String) throws {
-        enum Section { case top, rule, key, workspace }
+        enum Section { case top, rule, key, workspace, pair }
         var section = Section.top, sectionLine = 0
         var workspace: Int?, display: Int?
 
@@ -74,6 +86,17 @@ public struct Config: Equatable, Sendable {
             case .key:
                 if keys.last!.key.isEmpty { throw Problem(line: sectionLine, message: "this key needs a press") }
                 if keys.last!.newWindow.isEmpty { throw Problem(line: sectionLine, message: "this key needs a new_window") }
+            case .pair:
+                let pair = pairs.last!
+                if pair.left.isEmpty || pair.right.isEmpty {
+                    throw Problem(line: sectionLine, message: "this pair needs a left and a right")
+                }
+                if pair.left.lowercased() == pair.right.lowercased() {
+                    throw Problem(line: sectionLine, message: "a pair needs two different apps")
+                }
+                if let app = [pair.left, pair.right].first(where: { app in pairs.dropLast().contains { $0.side(of: app) != nil } }) {
+                    throw Problem(line: sectionLine, message: "\(app) is already in a pair")
+                }
             }
         }
 
@@ -94,7 +117,10 @@ public struct Config: Equatable, Sendable {
                 case "[[workspace]]":
                     section = .workspace
                     (workspace, display) = (nil, nil)
-                default: throw Problem(line: number, message: "expected [[rule]], [[workspace]] or [[key]], found \(line)")
+                case "[[pair]]":
+                    section = .pair
+                    pairs.append(Pair(left: "", right: ""))
+                default: throw Problem(line: number, message: "expected [[rule]], [[workspace]], [[key]] or [[pair]], found \(line)")
                 }
                 sectionLine = number
                 continue
@@ -134,7 +160,9 @@ public struct Config: Equatable, Sendable {
                 keys[keys.count - 1].key = name
                 keys[keys.count - 1].shift = parts.count == 2
             case (.key, "new_window", .string(let app)): keys[keys.count - 1].newWindow = app
-            case (.top, "at_start", _), (.rule, "app", _), (.key, "press", _), (.key, "new_window", _):
+            case (.pair, "left", .string(let app)): pairs[pairs.count - 1].left = app
+            case (.pair, "right", .string(let app)): pairs[pairs.count - 1].right = app
+            case (.pair, "left", _), (.pair, "right", _), (.top, "at_start", _), (.rule, "app", _), (.key, "press", _), (.key, "new_window", _):
                 throw Problem(line: number, message: "\(key) must be text in quotes")
             case (.rule, "float", _), (.top, "divider_keys", _):
                 throw Problem(line: number, message: "\(key) must be true or false")

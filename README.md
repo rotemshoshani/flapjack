@@ -28,7 +28,7 @@ Tests: `./test.sh`
 | --- | --- |
 | Cmd + 1–9, 0 | Go to the workspace (0 is workspace 10). Pressed again: next window |
 | Cmd + Shift + 1–9, 0 | Move the focused window there |
-| Cmd + \ | Two-way split on or off |
+| Cmd + \ | Two-way split on or off. On an app with a [pair](#pairs), the pair on or off |
 | Cmd + Shift + \ | Float or unfloat the focused window |
 | Cmd + Ctrl + \ | Trade places with the other display, only while two are connected |
 | Cmd + left/right | Move between halves, only while split |
@@ -45,6 +45,23 @@ When the menu bar is full, macOS hides items, starting from the left. Flapjack s
 Clicking a window or using Cmd-Tab goes to that window without changing the order. A new window goes just left of the one you were on, so the next press takes you back there. While split, the half you are in moves through the waiting windows and the other half stays put.
 
 Cmd + Q lets the app ask about unsaved work first, and never quits Finder. While Cmd + F is set, apps do not receive it, so it does not open Find.
+
+## Pairs
+
+Two apps can count as one window, side by side, while the rest of the workspace stays full screen:
+
+```toml
+[[pair]]
+left = "ru.keepcoder.Telegram"     # bundle identifiers
+right = "com.todoist.mac.Todoist"
+```
+
+- **Opening:** they join once both are open. The one that just opened decides the workspace, by its own rule if it has one, and the other comes to it. Opening one does not open the other.
+- **Going through the workspace:** the pair is one stop. Cmd + left/right moves between its halves.
+- **Cmd + \ on either app** separates or rejoins them, fetching the other from another workspace if needed. If the other is not open, it is an ordinary split. An ordinary split in the same workspace also separates them.
+- **Moving** takes both. Separate them first to move one.
+- **Closing, hiding, minimizing or floating one** gives the other the whole screen. They join again when it comes back; after floating, press Cmd + \.
+- Only the first window of each app joins.
 
 ## Two displays
 
@@ -96,6 +113,8 @@ new_window = "com.apple.finder"   # bundle identifier
 ```
 
 A `[[key]]` opens a new window of the app in the workspace you are in, starting the app if needed. Remove one to give the shortcut back to apps.
+
+A `[[pair]]` has two apps count as one window, see [Pairs](#pairs).
 
 ## Design choices
 

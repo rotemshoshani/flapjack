@@ -105,8 +105,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
             let workspace = model[number]
             let shown = workspace.visible
             // Stacked, the icons keep their places and only the highlight moves.
-            // Split, the two halves come first, as they are on screen.
-            let row = workspace.split == nil ? workspace.row : shown + workspace.waiting
+            // Split, the two halves come first, as they are on screen. A pair sits together in the row anyway.
+            let row = workspace.split == nil || workspace.isShowingPair ? workspace.row : shown + workspace.waiting
             let last = row.lastIndex(where: shown.contains) ?? 0
             let icons = row.dropFirst(max(0, last + 1 - maxIcons)).prefix(maxIcons)
             parts += icons.map { .icon($0, icon($0), lit: shown.contains($0)) }
